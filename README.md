@@ -47,6 +47,13 @@ page isn't change-worthy). Single-value sources (`amazon`,
 `json_value`, `page_llm`) keep their old → new pair on a value
 change; only a pure removal is suppressed.
 
+Any source can set `hide_source = true` (blank or missing =
+`false`) to omit the `Source: <url>` trailer line from the
+notification body. The URL still travels in the notification's
+click target, so this only drops the in-body repeat — useful
+for long or noisy API URLs (e.g. the OpenRouter models
+endpoint) where the trailer adds noise.
+
 Source URLs can include `{{...}}` placeholders for cache-busting
 or timestamp injection. Supported placeholders:
 
@@ -150,6 +157,7 @@ topic          = "my-own-channel"  # optional; blank = global [ntfy] topic
 items_path     = "data"
 id_field       = "id"
 title_field    = "name"
+hide_source    = true   # omit the "Source: <url>" trailer from the notification body
 
 # Amazon package tracking. The `cookies` field is the
 # Cookie header value from your browser's dev tools

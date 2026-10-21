@@ -220,7 +220,9 @@ func (amazonFetcher) Format(ctx context.Context, s *Source, added, removed []Ite
 	if newVal != "" {
 		fmt.Fprintf(&b, "To:   %s\n", newVal)
 	}
-	fmt.Fprintf(&b, "\nSource: %s\n", s.URL)
+	if !s.HideSource {
+		fmt.Fprintf(&b, "\nSource: %s\n", s.URL)
+	}
 
 	return Notification{
 		Title:    fmt.Sprintf("📦 %s: %s", s.Name, newVal),

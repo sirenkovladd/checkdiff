@@ -180,7 +180,10 @@ func formatListDiff(s *Source, added, removed []Item, click string) Notification
 	default:
 		fmt.Fprintf(&b, "%d removed for %s\n", len(removed), s.Name)
 	}
-	fmt.Fprintf(&b, "Source: %s\n\n", s.URL)
+	if !s.HideSource {
+		fmt.Fprintf(&b, "Source: %s\n", s.URL)
+	}
+	b.WriteString("\n")
 
 	if len(added) > 0 {
 		b.WriteString("Added:\n")

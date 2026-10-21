@@ -140,7 +140,10 @@ func (githubFileFetcher) Format(ctx context.Context, s *Source, added, removed [
 	const maxBody = 3500
 	var b strings.Builder
 	fmt.Fprintf(&b, "File changed: %s\n", s.Name)
-	fmt.Fprintf(&b, "Source: %s\n\n", s.URL)
+	if !s.HideSource {
+		fmt.Fprintf(&b, "Source: %s\n", s.URL)
+	}
+	b.WriteString("\n")
 	for i, it := range added {
 		if i >= 10 {
 			fmt.Fprintf(&b, "\n… and %d more\n", len(added)-i)

@@ -268,6 +268,69 @@ func TestJsonValueFormatClickLinkFallback(t *testing.T) {
 	}
 }
 
+func TestFormatHideSourceListDiff(t *testing.T) {
+	// With hide_source set, the list-style body (json/html/nfvl
+	// via formatListDiff) must omit the "Source: <url>" trailer
+	// while keeping the Added/Removed sections. Without it,
+	// the trailer stays (backward-compatible default).
+	added := []Item{mkItem("new/model", "New Model")}
+	removed := []Item{mkItem("old/model", "Old Model")}
+
+	hidden := &Source{ID: "or", Name: "OpenRouter", Type: "json", URL: "https://openrouter.ai/api/v1/models", HideSource: true}
+	n := jsonFetcher{}.Format(context.Background(), hidden, added, removed)
+	if strings.Contains(n.Body, "Source:") {
+		t.Errorf("hide_source: body should not contain a Source trailer, got:\n%s", n.Body)
+	}
+	if strings.Contains(n.Body, "openrouter.ai") {
+		t.Errorf("hide_source: body should not contain the URL, got:\n%s", n.Body)
+	}
+	if !strings.Contains(n.Body, "Added:") || !strings.Contains(n.Body, "Removed:") {
+		t.Errorf("hide_source: body should keep Added/Removed sections, got:\n%s", n.Body)
+	}
+	if n.Click != hidden.URL {
+		t.Errorf("hide_source: Click = %q, want URL %q (click target is unchanged)", n.Click, hidden.URL)
+	}
+
+	shown := &Source{ID: "or", Name: "OpenRouter", Type: "json", URL: "https://openrouter.ai/api/v1/models"}
+	n2 := jsonFetcher{}.Format(context.Background(), shown, added, removed)
+	if !strings.Contains(n2.Body, "Source: https://openrouter.ai/api/v1/models") {
+		t.Errorf("default: body should contain the Source trailer, got:\n%s", n2.Body)
+	}
+}
+
+func TestFormatHideSourceSingleValue(t *testing.T) {
+	// The single-value formatters (json_value, amazon) and the
+	// github_file formatter must all respect hide_source the
+	// same way: trailer omitted, signal kept, Click unchanged.
+	added := []Item{mkItem("new", "New")}
+	removed := []Item{mkItem("old", "Old")}
+
+	jv := &Source{ID: "x", Name: "X", Type: "json_value", URL: "https://example.com/api", HideSource: true}
+	nJV := jsonValueFetcher{}.Format(context.Background(), jv, added, removed)
+	if strings.Contains(nJV.Body, "Source:") {
+		t.Errorf("json_value hide_source: unexpected Source trailer in:\n%s", nJV.Body)
+	}
+
+	am := &Source{ID: "x", Name: "X", Type: "amazon", URL: "https://example.com/track", HideSource: true}
+	nAM := amazonFetcher{}.Format(context.Background(), am, added, removed)
+	if strings.Contains(nAM.Body, "Source:") {
+		t.Errorf("amazon hide_source: unexpected Source trailer in:\n%s", nAM.Body)
+	}
+
+	gh := &Source{ID: "x", Name: "X", Type: "github_file", URL: "https://example.com/file", HideSource: true}
+	nGH := githubFileFetcher{}.Format(context.Background(), gh, added, nil)
+	if strings.Contains(nGH.Body, "Source:") {
+		t.Errorf("github_file hide_source: unexpected Source trailer in:\n%s", nGH.Body)
+	}
+
+	// Defaults still show the trailer.
+	plain := &Source{ID: "x", Name: "X", Type: "json_value", URL: "https://example.com/api"}
+	nPlain := jsonValueFetcher{}.Format(context.Background(), plain, added, removed)
+	if !strings.Contains(nPlain.Body, "Source: https://example.com/api") {
+		t.Errorf("json_value default: expected Source trailer, got:\n%s", nPlain.Body)
+	}
+}
+
 func TestJsonValueValidate(t *testing.T) {
 	// url and path are required; type defaults to "json" if
 	// missing (an existing source config) so the user's

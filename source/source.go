@@ -138,6 +138,13 @@ type Source struct {
 	// change-worthy. Defaults to false (removals notify).
 	IgnoreRemovals bool `toml:"ignore_removals,omitempty" json:"ignore_removals,omitempty"`
 
+	// HideSource omits the "Source: <url>" trailer line from the
+	// notification body. The URL still travels in the ntfy Click
+	// header, so this only drops the in-body repeat — useful for
+	// long or noisy API URLs (e.g. the OpenRouter models endpoint)
+	// where the trailer adds noise. Defaults to false (trailer shown).
+	HideSource bool `toml:"hide_source,omitempty" json:"hide_source,omitempty"`
+
 	// ForgetAfter is the sliding-window TTL for the
 	// github_trending seen-cache (e.g. "720h"). A repo
 	// absent from all windows for longer than this is

@@ -133,7 +133,9 @@ func (jsonValueFetcher) Format(ctx context.Context, s *Source, added, removed []
 	if newVal != "" {
 		fmt.Fprintf(&b, "To:   %s\n", newVal)
 	}
-	fmt.Fprintf(&b, "\nSource: %s\n", s.URL)
+	if !s.HideSource {
+		fmt.Fprintf(&b, "\nSource: %s\n", s.URL)
+	}
 
 	// Click header: the source's static Link wins over the
 	// bare URL when set, so a single-value source (e.g. a

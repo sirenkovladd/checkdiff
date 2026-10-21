@@ -291,6 +291,7 @@ function openSourceDialog(src) {
   $("#source-interval").value = src?.check_interval || "";
   $("#source-enabled").checked = src?.enabled !== false;
   $("#source-ignore-removals").checked = !!src?.ignore_removals;
+  $("#source-hide-source").checked = !!src?.hide_source;
   renderTypeFields(src);
   dlg.showModal();
 }
@@ -381,6 +382,7 @@ function collectSourceForm() {
     check_interval: get("#source-interval").trim(),
     enabled: $("#source-enabled").checked,
     ignore_removals: $("#source-ignore-removals").checked,
+    hide_source: $("#source-hide-source").checked,
   };
   // Type-specific fields.
   const type = data.type;

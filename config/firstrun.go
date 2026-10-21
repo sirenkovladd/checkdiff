@@ -113,5 +113,6 @@ check_interval = "1h"
 # items_path      = "data"
 # id_field        = "id"
 # title_field     = "name"
+# hide_source     = true   # omit the "Source: <url>" trailer from the notification body
 `, token)
 }

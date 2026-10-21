@@ -78,6 +78,8 @@
     <label>Enabled <input type="checkbox" name="enabled" id="source-enabled" checked></label>
     <label>Ignore removals <input type="checkbox" name="ignore_removals" id="source-ignore-removals"></label>
     <p class="hint">When checked, removals don't notify: a removal-only diff is silently recorded, and a mixed diff notifies about additions only. Useful for rolling-window pages (e.g. changelogs) where old entries dropping off isn't change-worthy.</p>
+    <label>Hide source URL <input type="checkbox" name="hide_source" id="source-hide-source"></label>
+    <p class="hint">When checked, the notification body omits the <code>Source: &lt;url&gt;</code> trailer line (the URL still travels in the notification's click target). Useful for long or noisy API URLs.</p>
     <div id="source-type-fields"></div>
     <menu>
       <button value="cancel">Cancel</button>
