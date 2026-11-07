@@ -259,6 +259,7 @@ var registry = map[string]Fetcher{
 	"json":            jsonFetcher{},
 	"json_value":      jsonValueFetcher{},
 	"amazon":          amazonFetcher{},
+	"costco":          costcoFetcher{},
 	"github_trending": githubTrendingFetcher{},
 	"page_llm":        pageLLMfetcher{},
 	"nfvl":            nfvlFetcher{},
