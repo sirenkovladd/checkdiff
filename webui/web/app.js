@@ -309,6 +309,7 @@ function renderTypeFields(src) {
     github_trending: ["forget_after"],
     page_llm: ["selector", "prompt", "llm_model"],
     nfvl: ["league_id", "team_id", "client_id"],
+    costco: [],
   }[type] || [];
   for (const f of fields) {
     const label = document.createElement("label");
@@ -349,6 +350,14 @@ function renderTypeFields(src) {
     const hint = document.createElement("p");
     hint.className = "hint";
     hint.textContent = "Paste the Cookie header value from your browser's dev tools (Network tab → request → Request Headers). Without it the tracking page usually redirects to sign-in.";
+    container.appendChild(hint);
+  }
+  // costco-specific hint: explain the URL shape and the
+  // empty-baseline behavior.
+  if (type === "costco") {
+    const hint = document.createElement("p");
+    hint.className = "hint";
+    hint.textContent = "Paste the Costco search URL (e.g. https://www.costco.ca/s?keyword=leatherman). Tracks typeahead suggestions for its keyword; empty today records a quiet baseline, new suggestions notify.";
     container.appendChild(hint);
   }
 }

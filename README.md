@@ -17,6 +17,7 @@ Each entry in `~/.config/checkdiff/config.toml` is a "source":
 | `json`        | A JSON API. A configurable path (`items_path`, default `data`) locates the array of items; `id_field` (default `id`) and `title_field` (default `name`) pick the stable identifier and display name. Optional `link_field` attaches a per-item URL (e.g. a package tracking link) — the notification's Click header opens that URL instead of the source's URL, and the item is rendered as a markdown link in the body. Optional source-level `link` is a static URL for sources where every entry points at the same page (e.g. a single-package tracking source); it wins over the source's `url` when no per-item `Link` is available. Items are tracked by ID, so additions and removals are detected. Useful for sites that are client-rendered (React/Next.js) where the HTML is empty — the public API is the canonical source. |
 | `json_value`  | A JSON API whose current state is a single field. The `path` is a dot-separated JSON path (e.g. `body.button_status.notification`) to the scalar value to watch. The value is treated as the entire signal; a change fires a notification ("from X to Y"). |
 | `amazon`      | An Amazon shipment tracking page (e.g. `https://www.amazon.ca/gp/your-account/ship-track?itemId=...&orderId=...&shipmentId=...`). The fetcher parses the `pt-status-milestones` div, extracts the current step (the `data-last-reached="true"` milestone's label), the in-progress percent (the next milestone's `data-percent-complete`), and the "Step X of Y" segment from the aria-label. The formatted status string (`"Out for delivery; Step 3 of 4 (51%)"`) is the Item's ID; a change fires a notification. Amazon requires session cookies, so the source config must include the `cookies` field (paste the `Cookie` header value from your browser's dev tools). |
+| `costco`      | A Costco Canada catalog watch. The `url` is a Costco search URL — the fetcher polls the typeahead suggestions for its `keyword` param (the results page itself is a JS shell, so plain HTML scraping sees nothing). An empty suggestion list is the normal "nothing in the catalog" state: the first run records a quiet baseline and new suggestions notify as additions. |
 | `page_llm`    | A web page whose main content is summarized by an LLM. The `selector` (default `main`) extracts the page body text; any change fires a notification whose body is a 2-3 sentence LLM summary of old-vs-new (not a raw diff). When the LLM judges the change boilerplate-only it replies `NO_MEANINGFUL_CHANGE` and no notification is sent (the baseline still advances, so the same churn doesn't re-fire). Needs the global `[llm]` block (`provider` `openai`/`anthropic`/`responses` — match the model's endpoint table, e.g. `responses` for Muse Spark/Grok/GPT Luna; `server`, `model`, key via `api_key_env`/`api_key_file` + optional `api_key_path`) — e.g. an opencode Go subscription at `https://opencode.ai/zen/go/v1` with the key in `OPENCODE_API_KEY`. The client sends `x-opencode-session` (required) derived per-source. Optional per-source `prompt` (extra instruction) and `llm_model` (model override). With no model configured (or when the LLM call fails), the notification falls back to a truncated from/to diff so the change still notifies. |
 | `nfvl` | An NFVL (esportsdesk) team schedule, fetched with the form POST the page requires (`monthID=0` + team filter — plain GETs only return a partial page). One item per game with a stable ID (boxscore gameID, else date+teams); newly posted games notify as additions with date, matchup, and venue. Needs `league_id` + `team_id` (from `stats_1team.cfm` links); `client_id` defaults to `2768` (nfvl.ca). Pair with `ignore_removals = true` so only new postings notify. Note: esportsdesk sits behind an AWS WAF JS challenge that blocks some datacenter IPs — from a challenged network fetches fail loudly (no silent empty baseline). |
 | `github_trending` | GitHub trending digest: fetches the daily, weekly, and monthly windows (`?since=`) in one check and notifies once per new `owner/repo` as markdown links grouped by window. The seen-cache is global across windows with a sliding TTL (`forget_after`, default `"720h"`): re-sighting a repo resets its timer, and repos absent longer than the TTL are forgotten and may notify again. Append `?language=go` to `url` to filter by language. Best paired with a daily cron (`check_interval = "0 9 * * *"`). |
@@ -175,6 +176,19 @@ enabled        = true
 check_interval = "30m"
 # cookies = "session-id=...; ubid-acbca=...; at-acbca=..."
 # referer = "https://www.amazon.ca/gp/css/order-history/"
+
+# Costco Canada catalog watch. The fetcher polls the
+# typeahead suggestions for the search URL's keyword
+# (the results page is a JS shell, so html sources can't
+# see it). Empty today records a quiet baseline; new
+# suggestions notify as additions.
+[[sources]]
+id             = "costco-ca-leatherman"
+name           = "Costco Canada — Leatherman"
+type           = "costco"
+url            = "https://www.costco.ca/s?keyword=leatherman"
+enabled        = true
+check_interval = "1h"
 
 # Daily GitHub trending digest (9am server time). One
 # notification per new owner/repo across the daily, weekly,
