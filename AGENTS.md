@@ -118,6 +118,11 @@ the public web:
 Every request must carry the bearer token from the
 server-side config:
 
+> Shortcut: `scripts/checkdiff-api` wraps the curl calls
+> below (token lookup included). `scripts/checkdiff-api --help`
+> lists commands: sources, state, overview, content, run,
+> create, update, delete, logs, status, restart.
+
 ```sh
 TOKEN=$(ssh luiscup 'grep -E "^\s*token" ~/.config/checkdiff/config.toml | head -1 | sed -E "s/.*token\s*=\s*\"([^\"]+)\".*/\1/"')
 ```

@@ -469,6 +469,9 @@ func TestAmazonFetcherFetchSignInRedirect(t *testing.T) {
 	if !strings.Contains(err.Error(), "availability not found") {
 		t.Errorf("error should mention missing availability, got %q", err.Error())
 	}
+	if !strings.Contains(err.Error(), "bytes)") {
+		t.Errorf("error should report body size for captcha-vs-markup triage, got %q", err.Error())
+	}
 }
 
 // amazonProductExampleHTML mirrors the structure of a real

@@ -1,0 +1,147 @@
+#!/bin/bash
+# checkdiff-api — operate the deployed checkdiff daemon without
+# hand-rolling curl + token lookup each time.
+#
+#   scripts/checkdiff-api sources
+#   scripts/checkdiff-api content beelink-ser8-stock
+#   scripts/checkdiff-api run beelink-ser8-stock
+#   scripts/checkdiff-api logs -n 50 beelink
+#
+# Env overrides (same convention as deploy.sh):
+#   CHECKDIFF_SERVER=foo   SSH alias (default: luiscup)
+#   CHECKDIFF_TOKEN=...    bearer token (default: read from the
+#                          server-side config over SSH, once per run)
+#   CHECKDIFF_BASE=...     API base (default: https://checkdiff.sirenko.ca)
+set -euo pipefail
+
+SERVER="${CHECKDIFF_SERVER:-luiscup}"
+BASE="${CHECKDIFF_BASE:-https://checkdiff.sirenko.ca}"
+
+usage() {
+  cat <<'EOF'
+Usage: scripts/checkdiff-api <cmd> [args]
+
+  sources                list sources (id, type, interval, enabled)
+  state [id]             runtime state (all, or one source)
+  overview               one-shot sources+state summary (errors first)
+  content <id>           tracked content for a source ("View" dialog data)
+  run <id>               trigger an immediate check (202, coalesced)
+  create <file.json>     add a source from a JSON file
+  update <id> <file>     replace a source from a JSON file (full replace)
+  delete <id>            remove a source
+  logs [-n N] [-f] [pat] server journal tail, optional grep filter
+  status                 systemd service status
+  restart                restart the systemd service
+EOF
+  exit "${1:-0}"
+}
+
+need() { command -v "$1" >/dev/null || { echo "error: need $1" >&2; exit 1; }; }
+need ssh
+need curl
+need python3
+
+token() {
+  if [ -n "${CHECKDIFF_TOKEN:-}" ]; then
+    printf '%s' "$CHECKDIFF_TOKEN"
+  else
+    ssh "$SERVER" 'grep -E "^\s*token" ~/.config/checkdiff/config.toml | head -1 | sed -E "s/.*token\s*=\s*\"([^\"]+)\".*/\1/"'
+  fi
+}
+
+# api <method> <path> [file] — curl with auth, prints body, fails
+# loudly on transport errors; HTTP errors pass through with the
+# status line so the caller sees the daemon's message.
+api() {
+  local method="$1" path="$2" file="${3:-}"
+  local args=(-sS -H "Authorization: Bearer $(token)")
+  if [ -n "$file" ]; then
+    args+=(-H "Content-Type: application/json" --data-binary "@$file")
+  fi
+  curl "${args[@]}" -X "$method" "$BASE$path"
+}
+
+# json_compact — pretty-print stdin JSON, or pass through on failure.
+pp() { python3 -m json.tool; }
+
+table_sources() {
+  python3 -c '
+import json, sys
+for s in json.load(sys.stdin):
+    print("{:32} {:16} {:12} {}".format(
+        s.get("id", ""), s.get("type", ""),
+        s.get("check_interval", "-") or "-",
+        "off" if s.get("enabled") is False else "on"))
+'
+}
+
+overview() {
+  python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+st = d.get("state", {})
+print("sources: {}".format(len(d.get("sources", []))))
+bad = [(k, v.get("last_error", "")) for k, v in st.items() if v.get("last_error")]
+if bad:
+    print("errors:")
+    for k, e in sorted(bad):
+        print("  {}: {}".format(k, e[:160]))
+else:
+    print("errors: none")
+for s in sorted(d.get("sources", []), key=lambda x: x.get("id", "")):
+    v = st.get(s.get("id"), {})
+    print("  {:32} items={} next={}".format(
+        s.get("id", ""), v.get("items_count", "?"),
+        (v.get("next_run", "?") or "?")[:16]))
+'
+}
+
+cmd="${1:-}"; shift || true
+case "$cmd" in
+  ""|-h|--help|help) usage 0 ;;
+  sources)  api GET /api/sources | table_sources ;;
+  state)
+    if [ $# -ge 1 ]; then
+      api GET /api/state | python3 -c 'import json,sys; print(json.dumps(json.load(sys.stdin).get(sys.argv[1], {}), indent=2))' "$1"
+    else
+      api GET /api/state | pp
+    fi ;;
+  overview) api GET /api/overview | overview ;;
+  content)
+    [ $# -ge 1 ] || { echo "usage: $0 content <id>" >&2; exit 1; }
+    api GET "/api/sources/$1/content" | pp ;;
+  run)
+    [ $# -ge 1 ] || { echo "usage: $0 run <id>" >&2; exit 1; }
+    code=$(curl -sS -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $(token)" -X POST "$BASE/api/sources/$1/run")
+    echo "HTTP:$code" ;;
+  create)
+    [ $# -ge 1 ] || { echo "usage: $0 create <file.json>" >&2; exit 1; }
+    api POST /api/sources "$1" | pp ;;
+  update)
+    [ $# -ge 2 ] || { echo "usage: $0 update <id> <file.json>" >&2; exit 1; }
+    api PUT "/api/sources/$1" "$2" | pp ;;
+  delete)
+    [ $# -ge 1 ] || { echo "usage: $0 delete <id>" >&2; exit 1; }
+    code=$(curl -sS -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $(token)" -X DELETE "$BASE/api/sources/$1")
+    echo "HTTP:$code" ;;
+  logs)
+    n=30; follow=""
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        -n) n="$2"; shift 2 ;;
+        -f|--follow) follow="-f"; shift ;;
+        *) break ;;
+      esac
+    done
+    if [ $# -ge 1 ]; then
+      # Pipefail-safe: grep finding nothing is not an error here.
+      ssh "$SERVER" "journalctl --user -u checkdiff.service --no-pager -n $n $follow" | grep -i "$1" || true
+    else
+      ssh "$SERVER" "journalctl --user -u checkdiff.service --no-pager -n $n $follow"
+    fi ;;
+  status)
+    ssh "$SERVER" "systemctl --user status checkdiff.service --no-pager | head -12" ;;
+  restart)
+    ssh "$SERVER" "systemctl --user restart checkdiff.service && sleep 2 && systemctl --user is-active checkdiff.service" ;;
+  *) echo "unknown command: $cmd" >&2; usage 1 ;;
+esac

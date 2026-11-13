@@ -202,14 +202,17 @@ func (amazonFetcher) Fetch(ctx context.Context, s *Source, now time.Time) ([]Ite
 	// parse failed for a different, specific reason (e.g. the
 	// div exists but no milestone is marked last-reached).
 	// Masking those errors behind a product-parse error would
-	// hide the real problem.
+	// hide the real problem. Both error paths report the body
+	// size: a few KB means a captcha/sign-in page, ~MBs means
+	// Amazon changed the markup — that distinction is what
+	// decides the fix.
 	if !strings.Contains(err.Error(), "delivery status div not found") {
-		return nil, err
+		return nil, fmt.Errorf("%w (body %d bytes)", err, len(body))
 	}
 
 	availability, title, err := parseAmazonProduct(body)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w (body %d bytes)", err, len(body))
 	}
 	if fetchVerbose {
 		log.Printf("[%s] fetch ok: availability=%q (product=%q)", s.ID, availability, title)
