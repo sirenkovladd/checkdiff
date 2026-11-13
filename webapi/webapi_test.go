@@ -1,6 +1,7 @@
 package webapi
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -8,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"checkdiff/config"
 	"checkdiff/daemon"
@@ -854,5 +856,92 @@ func TestWebSourceContentTrending(t *testing.T) {
 	}
 	if len(got.Items) != 1 || got.Items[0].ID != "owner/repo" {
 		t.Errorf("items = %+v, want [owner/repo]", got.Items)
+	}
+}
+
+// newEmptyWebServer builds a Server whose config holds no
+// sources, so the daemon can be started without any goroutine
+// reaching the network.
+func newEmptyWebServer(t *testing.T) *Server {
+	t.Helper()
+	tok := "t"
+	cfg := &config.Config{
+		Ntfy:    config.NtfyConfig{Topic: "test"},
+		Check:   config.CheckConfig{Interval: "1h"},
+		Web:     config.WebConfig{Listen: "127.0.0.1:0", Token: &tok},
+		Sources: []source.Source{},
+	}
+	d := daemon.NewDaemon(cfg, &state.State{
+		Version: state.CurrentVersion,
+		Sources: map[string]*state.SourceState{},
+	}, notify.New("https://ntfy.sh", "test"), false)
+	dir := t.TempDir()
+	return NewServer(cfg, d, &state.State{
+		Version: state.CurrentVersion,
+		Sources: map[string]*state.SourceState{},
+	}, dir+"/config.toml", dir+"/state.json")
+}
+
+// TestWebSourceRunWaitsForPendingReload reproduces the real
+// create-then-run sequence: the API writes the config, the
+// runner appears only after the fsnotify watcher reloads it,
+// and the UI/CLI POSTs /run in between. That used to 404.
+func TestWebSourceRunWaitsForPendingReload(t *testing.T) {
+	ws := newEmptyWebServer(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ws_daemon(ws).Start(ctx) // parent context set; no sources yet
+	defer ws_daemon(ws).Stop()
+
+	body := `{"id":"fresh","name":"fresh","type":"json","url":"https://127.0.0.1:1"}`
+	if rw := callAuth(ws, http.MethodPost, "/api/sources", "t", body); rw.Code != http.StatusCreated {
+		t.Fatalf("create source: got %d; body=%s", rw.Code, rw.Body.String())
+	}
+
+	// Stand in for the fsnotify watcher: reload the server's
+	// config into the daemon a beat after the write.
+	go func() {
+		time.Sleep(30 * time.Millisecond)
+		ws_daemon(ws).Reload(ws_cfg(ws))
+	}()
+
+	oldBudget, oldDelay := triggerNowBudget, triggerNowRetryDelay
+	triggerNowBudget, triggerNowRetryDelay = 2*time.Second, 5*time.Millisecond
+	defer func() { triggerNowBudget, triggerNowRetryDelay = oldBudget, oldDelay }()
+
+	rw := callAuth(ws, http.MethodPost, "/api/sources/fresh/run", "t", "")
+	if rw.Code != http.StatusAccepted {
+		t.Fatalf("POST /run during pending reload: got %d, want 202; body=%s", rw.Code, rw.Body.String())
+	}
+}
+
+func TestWebSourceRunUnknownSource404sImmediately(t *testing.T) {
+	ws := newTestWebServer(t, "tok")
+	start := time.Now()
+	rw := callAuth(ws, http.MethodPost, "/api/sources/nope/run", "tok", "")
+	if rw.Code != http.StatusNotFound {
+		t.Fatalf("POST /run unknown source: got %d, want 404", rw.Code)
+	}
+	if elapsed := time.Since(start); elapsed > 50*time.Millisecond {
+		t.Errorf("unknown source took %s, want an immediate 404", elapsed)
+	}
+}
+
+func TestWebSourceRunDisabledSource404sImmediately(t *testing.T) {
+	ws := newTestWebServer(t, "tok")
+	disabled := false
+	ws.mu.Lock()
+	ws.cfg.Sources = append(ws.cfg.Sources, source.Source{
+		ID: "off", Name: "off", Type: "json", URL: "https://example.com/c", Enabled: &disabled,
+	})
+	ws.mu.Unlock()
+
+	start := time.Now()
+	rw := callAuth(ws, http.MethodPost, "/api/sources/off/run", "tok", "")
+	if rw.Code != http.StatusNotFound {
+		t.Fatalf("POST /run disabled source: got %d, want 404", rw.Code)
+	}
+	if elapsed := time.Since(start); elapsed > 50*time.Millisecond {
+		t.Errorf("disabled source took %s, want an immediate 404", elapsed)
 	}
 }

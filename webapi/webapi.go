@@ -397,6 +397,55 @@ func (w *Server) handleSources(rw http.ResponseWriter, r *http.Request) {
 // watcher triggers a daemon.Reload, which cancels the old
 // runner (preserving state) and starts a new one with the new
 // config.
+// triggerNowBudget and triggerNowRetryDelay bound how long
+// /run waits for a runner that a pending config reload is about
+// to create. They are vars so tests can shrink them; the
+// production values let the write path (API → config.WriteFile
+// → fsnotify → daemon.Reload → startOne) finish while still
+// capping the handler if the watcher stalls.
+var (
+	triggerNowBudget     = 2 * time.Second
+	triggerNowRetryDelay = 10 * time.Millisecond
+)
+
+// triggerNow asks the daemon to run a source now, tolerating the
+// race between an API write and the reload that spawns the
+// source's runner.
+//
+// The API writes the config to disk; the runner appears only
+// after the fsnotify watcher reloads it. Callers routinely POST
+// /run immediately after creating or updating a source (the
+// documented workflow), so a failed lookup is retried while the
+// server's own config says the source exists and is enabled. A
+// source the server has never heard of — or one that is
+// disabled, which never gets a runner — fails at once.
+func (w *Server) triggerNow(sourceID string) error {
+	deadline := time.Now().Add(triggerNowBudget)
+	for {
+		err := w.daemon.TriggerNow(sourceID)
+		if err == nil {
+			return nil
+		}
+		if !w.hasEnabledSource(sourceID) || !time.Now().Before(deadline) {
+			return err
+		}
+		time.Sleep(triggerNowRetryDelay)
+	}
+}
+
+// hasEnabledSource reports whether the server's in-memory config
+// holds an enabled source with the given ID.
+func (w *Server) hasEnabledSource(sourceID string) bool {
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	for i := range w.cfg.Sources {
+		if w.cfg.Sources[i].ID == sourceID {
+			return w.cfg.Sources[i].IsEnabled()
+		}
+	}
+	return false
+}
+
 // handleSourceContent returns the current content tracked by
 // a source, in a shape tailored to the source's type. Used
 // by the web UI's "View" dialog. The shapes:
@@ -532,7 +581,7 @@ func (w *Server) handleSourceByID(rw http.ResponseWriter, r *http.Request) {
 			http.Error(rw, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
-		if err := w.daemon.TriggerNow(sourceID); err != nil {
+		if err := w.triggerNow(sourceID); err != nil {
 			http.Error(rw, err.Error(), http.StatusNotFound)
 			return
 		}
