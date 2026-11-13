@@ -182,6 +182,9 @@ Read the verdict:
 A challenge fingerprint (`Cloudflare`, `AWS WAF`, `Kasada`,
 `DataDome`, `Akamai`, …) means JavaScript is required and no
 `User-Agent`, `Accept`, or `Referer` combination will get past it.
+The scraping fetchers say so themselves: a blocked `GET` names the
+vendor instead of returning a bare `403 Forbidden` (see
+`source/challenge.go`).
 Real precedents in this repo: `amazon` needs session cookies,
 `nfvl` POSTs a form behind AWS WAF, `costco` uses a typeahead API
 behind Kasada, and a Crowd Supply campaign page is behind a

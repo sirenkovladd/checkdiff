@@ -102,16 +102,19 @@ func (pageLLMfetcher) Fetch(ctx context.Context, s *Source, now time.Time) ([]It
 		return nil, err
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode != 200 {
-		return nil, fmt.Errorf("GET %s: %s", url, resp.Status)
-	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 5<<20)) // 5 MiB cap, same as html
 	if err != nil {
 		return nil, err
 	}
+	if resp.StatusCode != 200 {
+		return nil, statusError(url, resp.Status, body)
+	}
 
 	text, err := extractPageText(body, s.Selector)
 	if err != nil {
+		if errors.Is(err, errNoSelectorMatch) {
+			return nil, noMatchError(fmt.Sprintf("selector %q", s.Selector), body)
+		}
 		return nil, err
 	}
 	if fetchVerbose {
@@ -286,6 +289,12 @@ func formatPageLLMFallback(s *Source, oldVal, newVal, click string) Notification
 	}
 }
 
+// errNoSelectorMatch is returned by extractPageText when the
+// selector matched nothing. Fetch wraps it with a bot-protection
+// hint when the body looks like a challenge page (see
+// noMatchError).
+var errNoSelectorMatch = errors.New("no matching elements found")
+
 func truncateSide(s string, max int) string {
 	s = strings.TrimSpace(s)
 	if len(s) <= max {
@@ -324,7 +333,7 @@ func extractPageText(body []byte, selector string) (string, error) {
 	}
 	walk(doc)
 	if len(parts) == 0 {
-		return "", errors.New("no matching elements found")
+		return "", errNoSelectorMatch
 	}
 	// A selector like "main" usually matches once; a broader
 	// one (e.g. "div") can match nested elements whose texts

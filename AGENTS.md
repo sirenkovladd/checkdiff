@@ -52,9 +52,9 @@ Each type is one file in `source/` implementing `Fetcher`
 6. `source/<name>_test.go` — follow `source/format_test.go` and
    `source/source_test.go` (httptest, `t.Run`, table-driven).
 
-Fetchers that scrape a page should check whether the response is a
-bot-protection page before reporting "no matching elements" — see
-the fingerprints in `cmd/probe/main.go`.
+Fetchers that scrape a page use `source.DetectChallenge` (see
+`source/challenge.go`) so a bot-protection page reports the vendor
+instead of "no matching elements found".
 
 ## Building, testing, linting
 

@@ -138,7 +138,7 @@ func probe(target string, opts probeOptions) report {
 		rep.StatusCode = status.StatusCode
 		rep.Status = status.Status
 		rep.BodyBytes = size
-		rep.Challenge, rep.ChallengeWhy = detectChallenge(raw)
+		rep.Challenge, rep.ChallengeWhy = source.DetectChallenge(raw)
 	}
 
 	if opts.Type == "" {
@@ -215,48 +215,6 @@ func rawGET(target string, opts probeOptions) ([]byte, int, *http.Response, erro
 		return nil, 0, resp, err
 	}
 	return body, len(body), resp, nil
-}
-
-// challengeSignature is one bot-protection vendor's fingerprint.
-type challengeSignature struct {
-	Name string
-	// Body markers, matched case-insensitively.
-	Markers []string
-	// Phrases explaining what the marker means.
-	Why string
-}
-
-// challengeSignatures is ordered most-specific first: a
-// Cloudflare challenge page also contains the word "captcha", so
-// the generic entry must come last to avoid shadowing it.
-var challengeSignatures = []challengeSignature{
-	{Name: "Cloudflare", Markers: []string{"just a moment...", "cf_chl_opt", "cf-chl-", "__cf_chl"}, Why: "managed JS challenge; plain HTTP clients cannot pass it"},
-	{Name: "AWS WAF", Markers: []string{"aws-waf-token", "awswafintegration", "challenge.js", "a challenge was not presented"}, Why: "AWS WAF JS challenge"},
-	{Name: "Kasada", Markers: []string{"kpsdk", "kasada", "x-kpsdk"}, Why: "Kasada JS challenge"},
-	{Name: "DataDome", Markers: []string{"datadome", "captcha-delivery.com"}, Why: "DataDome bot protection"},
-	{Name: "PerimeterX", Markers: []string{"_pxcaptcha", "px-captcha", "perimeterx"}, Why: "PerimeterX bot protection"},
-	{Name: "Akamai", Markers: []string{"reference #", "akamai bot manager", "_abck"}, Why: "Akamai bot manager"},
-	{Name: "Imperva", Markers: []string{"incapsula", "_incap_ses"}, Why: "Imperva/Incapsula bot protection"},
-	{Name: "captcha", Markers: []string{"g-recaptcha", "hcaptcha", "recaptcha/api.js"}, Why: "captcha wall"},
-}
-
-// detectChallenge returns the vendor name and the marker that
-// matched, or "" when the body carries no challenge fingerprint.
-// A short body is itself a hint, but the caller reports size
-// separately.
-func detectChallenge(body []byte) (name, evidence string) {
-	if len(body) == 0 {
-		return "", ""
-	}
-	text := strings.ToLower(string(body))
-	for _, sig := range challengeSignatures {
-		for _, m := range sig.Markers {
-			if strings.Contains(text, m) {
-				return sig.Name + " (" + sig.Why + ")", m
-			}
-		}
-	}
-	return "", ""
 }
 
 // Human renders the report for a terminal.

@@ -3,7 +3,6 @@ package source
 import (
 	"bytes"
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -46,12 +45,12 @@ func (htmlFetcher) Fetch(ctx context.Context, s *Source, now time.Time) ([]Item,
 		return nil, err
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode != 200 {
-		return nil, fmt.Errorf("GET %s: %s", url, resp.Status)
-	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 5<<20)) // 5 MiB cap
 	if err != nil {
 		return nil, err
+	}
+	if resp.StatusCode != 200 {
+		return nil, statusError(url, resp.Status, body)
 	}
 
 	doc, err := html.Parse(bytes.NewReader(body))
@@ -81,7 +80,7 @@ func (htmlFetcher) Fetch(ctx context.Context, s *Source, now time.Time) ([]Item,
 	walk(doc)
 
 	if len(titles) == 0 {
-		return nil, errors.New("no matching elements found")
+		return nil, noMatchError(fmt.Sprintf("selector %q", s.Selector), body)
 	}
 
 	items := make([]Item, 0, len(titles))
