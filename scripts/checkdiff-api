@@ -3,9 +3,15 @@
 # hand-rolling curl + token lookup each time.
 #
 #   scripts/checkdiff-api sources
+#   scripts/checkdiff-api source openprinter
 #   scripts/checkdiff-api content beelink-ser8-stock
 #   scripts/checkdiff-api run beelink-ser8-stock
+#   scripts/checkdiff-api probe openprinter
 #   scripts/checkdiff-api logs -n 50 beelink
+#
+# Global flags (accepted anywhere):
+#   --json    raw JSON pass-through instead of the summary view
+#   --full    state: don't truncate long item IDs
 #
 # Env overrides (same convention as deploy.sh):
 #   CHECKDIFF_SERVER=foo   SSH alias (default: luiscup)
@@ -19,12 +25,19 @@ BASE="${CHECKDIFF_BASE:-https://checkdiff.sirenko.ca}"
 
 usage() {
   cat <<'EOF'
-Usage: scripts/checkdiff-api <cmd> [args]
+Usage: scripts/checkdiff-api [--json] [--full] <cmd> [args]
 
   sources                list sources (id, type, interval, enabled)
-  state [id]             runtime state (all, or one source)
+  source <id>            one source's full config as JSON
+  token                  print the bearer token (for composing in
+                         another program; never paste it into a chat)
+  state [id]             runtime state (all, or one source); long
+                         item IDs are truncated unless --full
   overview               one-shot sources+state summary (errors first)
   content <id>           tracked content for a source ("View" dialog data)
+  probe <id|url>         fetch like the daemon would: status, body size,
+                         bot-protection fingerprint, extractor output.
+                         Ids resolve to their url/type/selector.
   run <id>               trigger an immediate check (202, coalesced)
   create <file.json>     add a source from a JSON file
   update <id> <file>     replace a source from a JSON file (full replace)
@@ -40,6 +53,19 @@ need() { command -v "$1" >/dev/null || { echo "error: need $1" >&2; exit 1; }; }
 need ssh
 need curl
 need python3
+
+# Global flags may appear before or after the subcommand.
+JSON=0
+FULL=0
+_args=()
+for a in "$@"; do
+  case "$a" in
+    --json) JSON=1 ;;
+    --full) FULL=1 ;;
+    *) _args+=("$a") ;;
+  esac
+done
+if [ ${#_args[@]} -gt 0 ]; then set -- "${_args[@]}"; else set --; fi
 
 token() {
   if [ -n "${CHECKDIFF_TOKEN:-}" ]; then
@@ -75,6 +101,50 @@ for s in json.load(sys.stdin):
 '
 }
 
+# one_source <id> — full config JSON for a single source, or a
+# non-zero exit when the id is unknown.
+one_source() {
+  python3 -c '
+import json, sys
+sid = sys.argv[1]
+for s in json.load(sys.stdin):
+    if s.get("id") == sid:
+        print(json.dumps(s, indent=2))
+        raise SystemExit(0)
+print("source not found: " + sid, file=sys.stderr)
+raise SystemExit(1)
+' "$1"
+}
+
+# state_view <id|""> <full> — runtime state, with long item IDs
+# (page text for page_llm, whole-page IDs for html) truncated so a
+# single source doesn't dump kilobytes of text into the terminal.
+state_view() {
+  python3 -c '
+import json, sys
+sid, full = sys.argv[1], sys.argv[2] == "1"
+data = json.load(sys.stdin)
+if sid:
+    if sid not in data:
+        print("source not found in state: " + sid, file=sys.stderr)
+        raise SystemExit(1)
+    data = {sid: data[sid]}
+if not full:
+    for st in data.values():
+        seen = st.get("items_seen")
+        if not isinstance(seen, dict):
+            continue
+        trimmed = {}
+        for i, (k, v) in enumerate(seen.items()):
+            if i >= 8:
+                trimmed["__more__"] = "%d more (use --full)" % (len(seen) - 8)
+                break
+            trimmed[k[:120] + ("…" if len(k) > 120 else "")] = v
+        st["items_seen"] = trimmed
+print(json.dumps(data, indent=2))
+' "$1" "$2"
+}
+
 overview() {
   python3 -c '
 import json, sys
@@ -96,17 +166,55 @@ for s in sorted(d.get("sources", []), key=lambda x: x.get("id", "")):
 '
 }
 
+# probe_source <id|url> — run cmd/probe with the same url/type/
+# selector the daemon would use. An id is resolved against the
+# live config; anything else is treated as a URL.
+probe_source() {
+  local arg="$1"
+  local url="$arg" ptype="" selector="" prompt=""
+  if ! printf '%s' "$arg" | grep -q '^https\?://'; then
+    local src
+    src=$(api GET /api/sources | one_source "$arg") || exit 1
+    local rendered
+    rendered=$(python3 -c '
+import json, sys
+s = json.load(sys.stdin)
+print("\n".join([s.get("url", ""), s.get("type", ""),
+                 s.get("selector", "") or "", s.get("prompt", "") or ""]))
+' <<<"$src")
+    url=$(printf '%s\n' "$rendered" | sed -n '1p')
+    ptype=$(printf '%s\n' "$rendered" | sed -n '2p')
+    selector=$(printf '%s\n' "$rendered" | sed -n '3p')
+    prompt=$(printf '%s\n' "$rendered" | sed -n '4p')
+    echo "resolved: $arg -> $url (type=$ptype selector=$selector)" >&2
+  fi
+  local args=(-type "$ptype")
+  [ -n "$selector" ] && args+=(-selector "$selector")
+  [ -n "$prompt" ] && args+=(-prompt "$prompt")
+  [ "$JSON" = 1 ] && args+=(-json)
+  ( cd "$(dirname "$0")/.." && go run ./cmd/probe "${args[@]}" "$url" )
+}
+
 cmd="${1:-}"; shift || true
 case "$cmd" in
   ""|-h|--help|help) usage 0 ;;
-  sources)  api GET /api/sources | table_sources ;;
+  sources)
+    if [ "$JSON" = 1 ]; then api GET /api/sources | pp; else api GET /api/sources | table_sources; fi ;;
+  source)
+    [ $# -ge 1 ] || { echo "usage: $0 source <id>" >&2; exit 1; }
+    api GET /api/sources | one_source "$1" ;;
+  token)
+    token; echo ;;
   state)
-    if [ $# -ge 1 ]; then
-      api GET /api/state | python3 -c 'import json,sys; print(json.dumps(json.load(sys.stdin).get(sys.argv[1], {}), indent=2))' "$1"
+    if [ "$JSON" = 1 ] || [ "$FULL" = 1 ]; then
+      api GET /api/state | state_view "${1:-}" "$FULL"
     else
-      api GET /api/state | pp
+      api GET /api/state | state_view "${1:-}" 0
     fi ;;
   overview) api GET /api/overview | overview ;;
+  probe)
+    [ $# -ge 1 ] || { echo "usage: $0 probe <id|url>" >&2; exit 1; }
+    probe_source "$1" ;;
   content)
     [ $# -ge 1 ] || { echo "usage: $0 content <id>" >&2; exit 1; }
     api GET "/api/sources/$1/content" | pp ;;
