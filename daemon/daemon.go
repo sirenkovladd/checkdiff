@@ -256,18 +256,33 @@ func (d *Daemon) runOnce(ctx context.Context, s *source.Source, r *sourceRunner,
 	items, err := source.Fetch(ctx, s, now)
 	if err != nil {
 		log.Printf("[%s] check failed: %v", s.ID, err)
+		// Dedup repeated failures: notify only when the error
+		// is new (first failure, or a different message than
+		// last time). A repeated identical error is already in
+		// state and the user has already been told, so stay
+		// quiet instead of spamming ntfy every tick. A
+		// successful check clears LastError (via check.One's
+		// Remember), so the same error re-firing after a
+		// recovery notifies again, as does a changed message.
+		prevErr := ""
+		if ss := d.st.Snapshot(s.ID); ss != nil && ss.Record != nil {
+			prevErr = ss.Record.LastError
+		}
 		// Record the error in state so the web UI can surface
 		// it, but don't update items_seen (the source didn't
 		// successfully fetch).
 		d.st.RecordError(s.ID, now, next(now), err)
 		d.saveState()
-		// Every fetch failure publishes a high-priority warning
-		// so the user sees it in ntfy immediately instead of
+		if err.Error() == prevErr {
+			if d.verbose {
+				log.Printf("[%s] repeat error suppressed (same as last): %v", s.ID, err)
+			}
+			return
+		}
+		// New (or first, or changed, or post-recovery) fetch
+		// failure publishes a high-priority warning so the
+		// user sees it in ntfy immediately instead of
 		// discovering it later in the web UI's state view.
-		// No dedup: a repeated failure notifies again (the user
-		// explicitly wants a second notification when the same
-		// error re-fires), matching the documented "Source fetch
-		// fails → one high-priority warning notification" behavior.
 		d.notifyError(ctx, s, err)
 		return
 	}

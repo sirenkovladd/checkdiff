@@ -20,6 +20,7 @@ package source
 import (
 	"context"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 )
@@ -272,6 +273,11 @@ func SupportedTypes() []string {
 	for t := range registry {
 		out = append(out, t)
 	}
+	// Sort so error messages (and any UI listing) are stable
+	// across runs. Without this the "unsupported type" error
+	// embeds a random map order, which breaks exact-match
+	// dedup of repeated fetch errors in the daemon.
+	sort.Strings(out)
 	return out
 }
 

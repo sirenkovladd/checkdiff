@@ -283,7 +283,11 @@ TOML for you and the daemon hot-reloads).
   and the new baseline is recorded silently.
 - `github_trending`: new repos across the three windows → one digest notification with Daily:/Weekly:/Monthly: sections of markdown links. High-priority with 6+ new repos. No truncation: oversized bodies arrive as an attachment file.
 - Source fetch fails → one **high-priority warning**
-  notification, no state change.
+  notification on the first failure, repeats of the identical
+  error suppressed (dedup by exact message), a changed error
+  or an error after a successful check notifies again.
+  The error stays in state (`last_error`) so the web UI
+  keeps showing it while suppressed.
 
 ## Layout
 
@@ -341,6 +345,8 @@ checkdiff/
   on-disk format is versioned (v1 → v2) and migrated
   transparently on load — no data loss.
 - **No retries, no backoff.** A failure on one tick just means
-  we miss changes until the next tick. Errors are sent to
-  ntfy as high-priority warnings so they're visible.
+  we miss changes until the next tick. The first failure notifies
+  via ntfy as a high-priority warning; the identical error
+  repeating on later ticks is recorded in state but not
+  re-notified, so ntfy isn't spammed.
 - **Topic URL is the password.** Don't share it.

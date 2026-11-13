@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -461,9 +462,11 @@ func TestDaemonRunOnceNotifiesOnFetchError(t *testing.T) {
 	}
 }
 
-func TestDaemonRunOnceNotifiesTwiceOnRepeatError(t *testing.T) {
-	// The same error re-firing must notify again (no dedup):
-	// two consecutive failures produce two notifications.
+func TestDaemonRunOnceSuppressesRepeatError(t *testing.T) {
+	// The same error re-firing must NOT notify again (dedup):
+	// two consecutive identical failures produce one notification.
+	// The second run still records state but stays quiet so ntfy
+	// isn't spammed every tick.
 	ntfy, hits, _, _, _, _ := errorNtfyStub(t, "default-topic")
 	st := &state.State{Version: state.CurrentVersion, Sources: map[string]*state.SourceState{}}
 	cfg := &config.Config{Check: config.CheckConfig{Interval: "1h"}}
@@ -473,8 +476,50 @@ func TestDaemonRunOnceNotifiesTwiceOnRepeatError(t *testing.T) {
 	r := &sourceRunner{runNowCh: make(chan struct{}, 1)}
 	d.runOnce(context.Background(), s, r, next)
 	d.runOnce(context.Background(), s, r, next)
+	if got := atomic.LoadInt32(hits); got != 1 {
+		t.Errorf("publish hits = %d, want 1 (repeat error must be suppressed)", got)
+	}
+}
+
+func TestDaemonRunOnceNotifiesOnChangedError(t *testing.T) {
+	// A different error message is new information: it must
+	// notify again even though the previous tick also failed.
+	ntfy, hits, _, _, _, _ := errorNtfyStub(t, "default-topic")
+	st := &state.State{Version: state.CurrentVersion, Sources: map[string]*state.SourceState{}}
+	cfg := &config.Config{Check: config.CheckConfig{Interval: "1h"}}
+	d := NewDaemon(cfg, st, ntfy, false)
+	s := &source.Source{ID: "bad", Name: "bad source", Type: "nope", URL: "https://example.com"}
+	next, _ := schedule.Parse("1h")
+	r := &sourceRunner{runNowCh: make(chan struct{}, 1)}
+	d.runOnce(context.Background(), s, r, next)
+	// Simulate the error changing (e.g. DNS error becomes HTTP
+	// 500) by rewriting the stored message, then fail again.
+	if ss := st.Snapshot("bad"); ss == nil || ss.Record == nil || ss.Record.LastError == "" {
+		t.Fatalf("expected recorded error after first failure, got %+v", ss)
+	}
+	st.RecordError("bad", time.Now(), time.Now().Add(time.Hour), errors.New("injected different failure"))
+	d.runOnce(context.Background(), s, r, next)
 	if got := atomic.LoadInt32(hits); got != 2 {
-		t.Errorf("publish hits = %d, want 2 (repeat error must notify again)", got)
+		t.Errorf("publish hits = %d, want 2 (changed error must notify again)", got)
+	}
+}
+
+func TestDaemonRunOnceNotifiesAfterRecovery(t *testing.T) {
+	// Success clears LastError, so the same error re-firing
+	// after a recovery is new again and must notify.
+	ntfy, hits, _, _, _, _ := errorNtfyStub(t, "default-topic")
+	st := &state.State{Version: state.CurrentVersion, Sources: map[string]*state.SourceState{}}
+	cfg := &config.Config{Check: config.CheckConfig{Interval: "1h"}}
+	d := NewDaemon(cfg, st, ntfy, false)
+	s := &source.Source{ID: "bad", Name: "bad source", Type: "nope", URL: "https://example.com"}
+	next, _ := schedule.Parse("1h")
+	r := &sourceRunner{runNowCh: make(chan struct{}, 1)}
+	d.runOnce(context.Background(), s, r, next)
+	// Simulate a successful check clearing the error.
+	st.Remember("bad", nil, time.Now(), time.Now().Add(time.Hour), 0, 0, "")
+	d.runOnce(context.Background(), s, r, next)
+	if got := atomic.LoadInt32(hits); got != 2 {
+		t.Errorf("publish hits = %d, want 2 (error after recovery must notify again)", got)
 	}
 }
 
