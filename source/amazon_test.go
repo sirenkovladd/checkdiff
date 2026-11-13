@@ -4,7 +4,9 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -607,5 +609,109 @@ func TestAmazonFetcherPrefersTrackingOverProduct(t *testing.T) {
 	want := "Out for delivery; Step 3 of 4 (51%)"
 	if items[0].ID != want {
 		t.Errorf("Item.ID = %q, want tracking status %q", items[0].ID, want)
+	}
+}
+
+// amazonInterstitialHTML mirrors the real soft bot-check page
+// Amazon serves instead of a product page once an IP is throttled
+// (~3.7 KB, HTTP 200, no captcha widget). Submitting its form
+// clears the flag server-side.
+const amazonInterstitialHTML = `<!DOCTYPE html><html class="a-no-js" lang="en-us"><head><title dir="ltr">Amazon.ca</title></head><body>
+<div class="a-container a-padding-double-large">
+  <h4>Click the button below to continue shopping</h4>
+  <form method="get" action="/errors_page/validateCaptcha" name="">
+    <input type="hidden" name="amzn" value="pygB4fVAeByVf2Y8BMUE0Q==" />
+    <input type="hidden" name="amzn-r" value="&#047;" />
+    <input type="hidden" name="field-keywords" value="NBURPK" />
+    <button type="submit" class="a-button-text" alt="Continue shopping">Continue shopping</button>
+  </form>
+</div>
+</body></html>`
+
+func TestAmazonInterstitialURL(t *testing.T) {
+	got := amazonInterstitialURL("https://www.amazon.ca/dp/B0D5M6NB2Z", []byte(amazonInterstitialHTML))
+	if got == "" {
+		t.Fatal("amazonInterstitialURL: got empty, want the clearance URL")
+	}
+	if !strings.HasPrefix(got, "https://www.amazon.ca/errors_page/validateCaptcha?") {
+		t.Errorf("clearance URL = %q, want the absolute validateCaptcha endpoint", got)
+	}
+	u, err := url.Parse(got)
+	if err != nil {
+		t.Fatalf("parse %q: %v", got, err)
+	}
+	want := map[string]string{"amzn": "pygB4fVAeByVf2Y8BMUE0Q==", "amzn-r": "/", "field-keywords": "NBURPK"}
+	for k, v := range want {
+		if q := u.Query().Get(k); q != v {
+			t.Errorf("param %s = %q, want %q", k, q, v)
+		}
+	}
+}
+
+func TestAmazonInterstitialURLIgnoresRealPages(t *testing.T) {
+	if got := amazonInterstitialURL("https://www.amazon.ca/dp/B0D5M6NB2Z", []byte(amazonProductExampleHTML)); got != "" {
+		t.Errorf("amazonInterstitialURL on a product page = %q, want empty", got)
+	}
+	if got := amazonInterstitialURL("https://www.amazon.ca/dp/x", []byte(amazonExampleHTML)); got != "" {
+		t.Errorf("amazonInterstitialURL on a tracking page = %q, want empty", got)
+	}
+}
+
+func TestAmazonFetcherClearsInterstitial(t *testing.T) {
+	// The first product request gets the bot-check page, the
+	// clearance form is submitted, and the retry gets the real
+	// page. Before this recovery the fetch failed with
+	// "availability not found" on every throttled poll.
+	var cleared atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/errors_page/validateCaptcha") {
+			if got := r.URL.Query().Get("amzn"); got != "pygB4fVAeByVf2Y8BMUE0Q==" {
+				t.Errorf("clearance form amzn = %q, want the token from the interstitial", got)
+			}
+			cleared.Store(true)
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+		if !cleared.Load() {
+			w.Write([]byte(amazonInterstitialHTML))
+			return
+		}
+		w.Write([]byte(amazonProductExampleHTML))
+	}))
+	defer srv.Close()
+
+	s := &Source{ID: "beelink-ser8", Name: "Beelink SER8", Type: "amazon", URL: srv.URL + "/dp/B0D5M6NB2Z"}
+	items, err := amazonFetcher{}.Fetch(context.Background(), s, time.Now())
+	if err != nil {
+		t.Fatalf("Fetch: %v", err)
+	}
+	if len(items) != 1 || items[0].ID != "Only 8 left in stock." {
+		t.Fatalf("items = %+v, want the availability text", items)
+	}
+	if !cleared.Load() {
+		t.Error("the clearance form was never submitted")
+	}
+}
+
+func TestAmazonFetcherInterstitialSurvivesOneRetry(t *testing.T) {
+	// A page that keeps serving the interstitial must still
+	// fail, and must fail once — not loop.
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/errors_page/validateCaptcha") {
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+		hits.Add(1)
+		w.Write([]byte(amazonInterstitialHTML))
+	}))
+	defer srv.Close()
+
+	s := &Source{ID: "x", Type: "amazon", URL: srv.URL + "/dp/B0D5M6NB2Z"}
+	if _, err := (amazonFetcher{}).Fetch(context.Background(), s, time.Now()); err == nil {
+		t.Fatal("Fetch: got nil error, want the availability error")
+	}
+	if got := hits.Load(); got != 2 {
+		t.Errorf("product requests = %d, want 2 (original + one retry)", got)
 	}
 }

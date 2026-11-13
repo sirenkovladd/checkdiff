@@ -8,6 +8,8 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/http/cookiejar"
+	"net/url"
 	"strings"
 	"time"
 
@@ -124,66 +126,37 @@ func (amazonFetcher) Fetch(ctx context.Context, s *Source, now time.Time) ([]Ite
 	if fetchVerbose {
 		log.Printf("[%s] fetch: GET %s", s.ID, url)
 	}
-	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
+
+	// A cookie jar keeps whatever Amazon sets across the
+	// interstitial handshake below, the way a browser would.
+	// The user's session cookies (if configured) still travel
+	// in the request header.
+	jar, _ := cookiejar.New(nil)
+	client := &http.Client{Timeout: 30 * time.Second, Jar: jar}
+
+	body, code, err := amazonGet(ctx, client, s, url)
 	if err != nil {
 		return nil, err
 	}
-	// Amazon's tracking page is browser-rendered. The
-	// server returns a sign-in redirect (or a bot-detection
-	// challenge) if the request doesn't look like a real
-	// browser. The default headers below are the same ones
-	// a Chrome 150 visit would send; the user provides
-	// session cookies via the optional `cookies` field.
-	req.Header.Set("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36")
-	req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8")
-	req.Header.Set("Accept-Language", "en-US,en;q=0.9")
-	req.Header.Set("Cache-Control", "no-cache")
-	req.Header.Set("Pragma", "no-cache")
-	req.Header.Set("DNT", "1")
-	req.Header.Set("Sec-Fetch-Dest", "document")
-	req.Header.Set("Sec-Fetch-Mode", "navigate")
-	req.Header.Set("Sec-Fetch-Site", "same-origin")
-	req.Header.Set("Sec-Fetch-User", "?1")
-	req.Header.Set("Sec-GPC", "1")
-	req.Header.Set("Upgrade-Insecure-Requests", "1")
-	if s.Cookies != "" {
-		req.Header.Set("Cookie", s.Cookies)
-	}
-	// The Referer is the page the user came from. For tracking
-	// pages the default is the order history page (the natural
-	// navigation path a real user takes to reach a tracking
-	// page); the user can override via the optional `referer`
-	// field for regions that use a different landing page. For
-	// product pages NO default Referer is sent: probing showed
-	// Amazon answers an order-history Referer on a product URL
-	// with a captcha page (no availability div), while the same
-	// request without a Referer returns the full product page.
-	// An explicit per-source `referer` is still honored for
-	// product pages.
-	referer := s.Referer
-	if referer == "" && isAmazonTrackingURL(url) {
-		referer = defaultAmazonReferer(url)
-	}
-	if referer != "" {
-		req.Header.Set("Referer", referer)
+	if code != http.StatusOK {
+		return nil, fmt.Errorf("GET %s: %d %s", url, code, http.StatusText(code))
 	}
 
-	client := &http.Client{Timeout: 30 * time.Second}
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != 200 {
-		return nil, fmt.Errorf("GET %s: %s", url, resp.Status)
-	}
-	// 5 MiB cap, same as the html fetcher. Amazon's
-	// tracking page is small (a few hundred KiB) but the
-	// shared cap means a misconfigured source can't fill
-	// RAM.
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 5<<20))
-	if err != nil {
-		return nil, err
+	// Amazon answers a client it suspects with a small
+	// "Continue shopping" interstitial instead of the page.
+	// It is not a captcha: submitting the form it carries
+	// clears the flag server-side, after which the real page
+	// is served. Without that handshake every poll from a
+	// throttled IP fails with "availability not found".
+	if clearURL := amazonInterstitialURL(url, body); clearURL != "" {
+		log.Printf("[%s] amazon interstitial (bot check), clearing", s.ID)
+		if cleared, cerr := amazonClearInterstitial(ctx, client, clearURL); cerr != nil {
+			log.Printf("[%s] clearing amazon interstitial failed: %v", s.ID, cerr)
+		} else if cleared {
+			if b2, st2, gerr := amazonGet(ctx, client, s, url); gerr == nil && st2 == http.StatusOK {
+				body = b2
+			}
+		}
 	}
 
 	status, err := parseAmazonStatus(body)
@@ -577,4 +550,162 @@ func extractStepCount(ariaLabel string) string {
 		}
 	}
 	return strings.TrimSpace(rest)
+}
+
+// amazonUserAgent is the User-Agent sent on every Amazon request.
+// The tracking page is browser-rendered, and the server answers a
+// request that doesn't look like a real browser with a sign-in
+// redirect (or a bot check).
+const amazonUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36"
+
+// amazonGet performs one Amazon request with the browser headers
+// the server expects, returning the body and the status code. The
+// user's session cookies travel in the Cookie header; the client's
+// jar collects whatever Amazon sets in response.
+func amazonGet(ctx context.Context, client *http.Client, s *Source, url string) ([]byte, int, error) {
+	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
+	if err != nil {
+		return nil, 0, err
+	}
+	req.Header.Set("User-Agent", amazonUserAgent)
+	req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8")
+	req.Header.Set("Accept-Language", "en-US,en;q=0.9")
+	req.Header.Set("Cache-Control", "no-cache")
+	req.Header.Set("Pragma", "no-cache")
+	req.Header.Set("DNT", "1")
+	req.Header.Set("Sec-Fetch-Dest", "document")
+	req.Header.Set("Sec-Fetch-Mode", "navigate")
+	req.Header.Set("Sec-Fetch-Site", "same-origin")
+	req.Header.Set("Sec-Fetch-User", "?1")
+	req.Header.Set("Sec-GPC", "1")
+	req.Header.Set("Upgrade-Insecure-Requests", "1")
+	if s.Cookies != "" {
+		req.Header.Set("Cookie", s.Cookies)
+	}
+	// The Referer is the page the user came from. For tracking
+	// pages the default is the order history page (the natural
+	// navigation path a real user takes to reach a tracking page);
+	// the user can override via the optional `referer` field for
+	// regions that use a different landing page. For product pages
+	// NO default Referer is sent: probing showed Amazon answers an
+	// order-history Referer on a product URL with a captcha page (no
+	// availability div), while the same request without a Referer
+	// returns the full product page.
+	referer := s.Referer
+	if referer == "" && isAmazonTrackingURL(url) {
+		referer = defaultAmazonReferer(url)
+	}
+	if referer != "" {
+		req.Header.Set("Referer", referer)
+	}
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer resp.Body.Close()
+	// 5 MiB cap, same as the html fetcher. Amazon's tracking page is
+	// small (a few hundred KiB) but the shared cap means a
+	// misconfigured source can't fill RAM.
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 5<<20))
+	if err != nil {
+		return nil, resp.StatusCode, err
+	}
+	return body, resp.StatusCode, nil
+}
+
+// amazonInterstitialMarker identifies Amazon's soft bot-check page.
+// It is deliberately a page-content match, not a status match: the
+// interstitial is served with 200.
+const amazonInterstitialMarker = "/errors_page/validateCaptcha"
+
+// amazonInterstitialURL reports whether body is Amazon's
+// "Click the button below to continue shopping" interstitial and,
+// if so, returns the absolute URL of the clearance form it carries.
+//
+// The form is a GET with per-response hidden inputs (`amzn`,
+// `amzn-r`, `field-keywords`), so the parameters have to be read out
+// of this response rather than constructed. Returns "" when the body
+// is not the interstitial.
+func amazonInterstitialURL(pageURL string, body []byte) string {
+	if !bytes.Contains(body, []byte(amazonInterstitialMarker)) {
+		return ""
+	}
+	doc, err := html.Parse(bytes.NewReader(body))
+	if err != nil {
+		return ""
+	}
+
+	var action string
+	params := url.Values{}
+	var walk func(*html.Node) bool
+	walk = func(n *html.Node) bool {
+		if n.Type == html.ElementNode && n.Data == "form" {
+			a := getAttr(n, "action")
+			if strings.Contains(a, amazonInterstitialMarker) {
+				action = a
+				for c := n.FirstChild; c != nil; c = c.NextSibling {
+					collectInputs(c, params)
+				}
+				return true
+			}
+		}
+		for c := n.FirstChild; c != nil; c = c.NextSibling {
+			if walk(c) {
+				return true
+			}
+		}
+		return false
+	}
+	walk(doc)
+	if action == "" {
+		return ""
+	}
+
+	base, err := url.Parse(pageURL)
+	if err != nil {
+		return ""
+	}
+	ref, err := url.Parse(action)
+	if err != nil {
+		return ""
+	}
+	clear := base.ResolveReference(ref)
+	clear.RawQuery = params.Encode()
+	return clear.String()
+}
+
+// collectInputs adds every hidden input under n to params.
+func collectInputs(n *html.Node, params url.Values) {
+	if n.Type == html.ElementNode && n.Data == "input" {
+		name := getAttr(n, "name")
+		if name != "" {
+			params.Set(name, getAttr(n, "value"))
+		}
+	}
+	for c := n.FirstChild; c != nil; c = c.NextSibling {
+		collectInputs(c, params)
+	}
+}
+
+// amazonClearInterstitial submits the interstitial's clearance
+// form and follows the redirect it answers with. Amazon replies 202
+// with an empty body; anything below 400 counts as cleared, and the
+// caller re-fetches the original page to find out for real.
+func amazonClearInterstitial(ctx context.Context, client *http.Client, clearURL string) (bool, error) {
+	req, err := http.NewRequestWithContext(ctx, "GET", clearURL, nil)
+	if err != nil {
+		return false, err
+	}
+	req.Header.Set("User-Agent", amazonUserAgent)
+	req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+	req.Header.Set("Accept-Language", "en-US,en;q=0.9")
+	req.Header.Set("Upgrade-Insecure-Requests", "1")
+	resp, err := client.Do(req)
+	if err != nil {
+		return false, err
+	}
+	defer resp.Body.Close()
+	io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+	return resp.StatusCode < 400, nil
 }
