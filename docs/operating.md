@@ -179,6 +179,12 @@ Read the verdict:
 | `reachable, but the extractor found nothing` | The fetch works and the selector is wrong (or the markup changed). Fix `selector`.                     |
 | `pollable`                                   | Good; the source should fetch. If the daemon still errors, compare its config (`source <id>`).          |
 
+An Amazon source reporting `availability not found` on a ~4 KB body is
+not a captcha and needs no cookies: it is the "continue shopping" bot
+check, which the `amazon` fetcher now clears on its own (see
+`source/amazon.go`). Real captchas and sign-in redirects still need
+`cookies`.
+
 A challenge fingerprint (`Cloudflare`, `AWS WAF`, `Kasada`,
 `DataDome`, `Akamai`, …) means JavaScript is required and no
 `User-Agent`, `Accept`, or `Referer` combination will get past it.
