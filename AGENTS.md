@@ -118,11 +118,6 @@ the public web:
 Every request must carry the bearer token from the
 server-side config:
 
-> Shortcut: `scripts/checkdiff-api` wraps the curl calls
-> below (token lookup included). `scripts/checkdiff-api --help`
-> lists commands: sources, state, overview, content, run,
-> create, update, delete, logs, status, restart.
-
 ```sh
 TOKEN=$(ssh luiscup 'grep -E "^\s*token" ~/.config/checkdiff/config.toml | head -1 | sed -E "s/.*token\s*=\s*\"([^\"]+)\".*/\1/"')
 ```
@@ -132,6 +127,19 @@ the new token in the response, then updates the config and
 the in-memory state on the server). After a rotation,
 update the browser's `localStorage` key `checkdiff.token`
 to match.
+
+### Debugging
+
+- Prefer `scripts/checkdiff-api` over the hand-rolled curl
+  calls below (token lookup included). `scripts/checkdiff-api
+  --help` lists commands: sources, state, overview, content,
+  run, create, update, delete, logs, status, restart.
+- Huge pages: never `fetch` an MB-scale page into context —
+  `curl -sS -L --compressed -o /tmp/<name>.html <url>` then
+  `grep` / python the needle out of the saved file.
+- Triage fetch failures by body size (in the error string):
+  a few KB = captcha/sign-in page, ~MBs = the site changed
+  its markup.
 
 ### Listing sources
 
