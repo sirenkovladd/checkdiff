@@ -458,15 +458,15 @@ func (w *Server) handleSourceContent(rw http.ResponseWriter, r *http.Request, so
 
 	case "amazon":
 		// The amazon fetcher returns a single Item whose ID
-		// is the formatted status string (e.g. "Out for
-		// delivery; Step 3 of 4 (51%)"). The "View" dialog
-		// shows it the same way it shows a json_value
+		// is the formatted status string (tracking pages) or
+		// the availability text (product pages). The "View"
+		// dialog shows it the same way it shows a json_value
 		// source: a single highlighted value. The full
-		// aria-label is in the Item's Body at fetch time
-		// but isn't stored in state (state only stores
-		// IDs); the user can click through to the source
-		// URL via the notification's Click header to see
-		// the live page with all the milestone details.
+		// aria-label (tracking) or product title (product) is
+		// in the Item's Body at fetch time but isn't stored in
+		// state (state only stores IDs); the user can click
+		// through to the source URL via the notification's Click
+		// header to see the live page with all the details.
 		value := ""
 		if len(items) > 0 {
 			value = items[0]["id"]

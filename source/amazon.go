@@ -16,34 +16,47 @@ import (
 )
 
 // amazonFetcher implements the Fetcher interface for the
-// "amazon" source type: an Amazon shipment tracking page
-// (e.g. https://www.amazon.ca/gp/your-account/ship-track?itemId=...
-// &orderId=...&shipmentId=...). The page contains a div with
-// role="list" and class "pt-status-milestones" whose
-// aria-label and the data-last-reached child describe the
-// current delivery state ("Out for delivery; Step 3 of 4
-// (51%)"). When the state changes between runs, the user is
-// notified.
+// "amazon" source type, which covers two Amazon page shapes:
+//
+//  1. Shipment tracking pages (e.g.
+//     https://www.amazon.ca/gp/your-account/ship-track?itemId=...
+//     &orderId=...&shipmentId=...). The page contains a div with
+//     role="list" and class "pt-status-milestones" whose
+//     aria-label and the data-last-reached child describe the
+//     current delivery state ("Out for delivery; Step 3 of 4
+//     (51%)"). When the state changes between runs, the user is
+//     notified.
+//  2. Product pages (e.g. https://www.amazon.ca/dp/B0D5M6NB2Z).
+//     The fetcher extracts the buy-box availability text from the
+//     div with id "availability" (e.g. "Only 8 left in stock.")
+//     and the product title for context. When the availability
+//     text changes between runs, the user is notified.
+//
+// Fetch auto-detects the shape: if the milestones div is
+// present the tracking parser runs, otherwise the product
+// parser runs. If Amazon redesigns either page, the
+// corresponding parser will need an update.
 //
 // Where the json_value fetcher is the right choice: a JSON
 // field that exposes the current state as a single string.
 //
-// Where amazon is the right choice: an HTML page where the
-// current state is buried inside a specific DOM structure.
+// Where amazon is the right choice: an Amazon HTML page where
+// the current state is buried inside a specific DOM structure.
 // The fetcher hard-codes the selectors it knows about
-// (pt-status-milestones, data-last-reached, etc.); if Amazon
+// (pt-status-milestones, data-last-reached, availability, etc.); if Amazon
 // redesigns the page, the fetcher will need an update.
 //
 // Diff semantics: a single Item whose ID is the formatted
-// status string. When the ID changes, the diff machinery in
+// status string (tracking) or the availability text (product). When the ID changes, the diff machinery in
 // check.One produces one added Item and one removed Item,
 // and the Format helper renders a "from X to Y"
 // notification.
 //
 // Cookies: Amazon's tracking page requires the user's
 // session cookies to be sent, otherwise the response is a
-// redirect to sign-in (or a bot-detection challenge). The
-// user provides the Cookie header value via the optional
+// redirect to sign-in (or a bot-detection challenge). Product
+// pages are visible anonymously, so cookies are optional there.
+// The user provides the Cookie header value via the optional
 // `cookies` field in the source config. Keep the config
 // file's permissions restrictive — the daemon writes it
 // 0600 — since session cookies are a long-lived credential.
@@ -98,15 +111,14 @@ func (s amazonStatus) Value() string {
 	return b.String()
 }
 
-// Fetch retrieves the current delivery status from an
-// Amazon shipment tracking page. The page is fetched with
+// Fetch retrieves the current Amazon state. Tracking pages
+// return the formatted delivery status; product pages return
+// the buy-box availability text. The page is fetched with
 // realistic browser headers (User-Agent, Accept, etc.) and
-// the user's session cookies (if provided). The status is
-// extracted from the "pt-status-milestones" div's
-// aria-label and the data-last-reached milestone's label
-// and the next milestone's percent. Returns a single Item
-// whose ID is the formatted status string; a change in the
-// ID between runs triggers a notification.
+// the user's session cookies (if provided). Returns a single
+// Item whose ID is the formatted status string (tracking) or
+// the availability text (product); a change in the ID between
+// runs triggers a notification.
 func (amazonFetcher) Fetch(ctx context.Context, s *Source, now time.Time) ([]Item, error) {
 	url := template.Render(s.URL, now)
 	if fetchVerbose {
@@ -137,15 +149,20 @@ func (amazonFetcher) Fetch(ctx context.Context, s *Source, now time.Time) ([]Ite
 	if s.Cookies != "" {
 		req.Header.Set("Cookie", s.Cookies)
 	}
-	// The Referer is the page the user came from. The
-	// default is the order history page (the natural
+	// The Referer is the page the user came from. For tracking
+	// pages the default is the order history page (the natural
 	// navigation path a real user takes to reach a tracking
-	// page); the user can override via the optional
-	// `referer` field for regions that use a different
-	// landing page.
+	// page); the user can override via the optional `referer`
+	// field for regions that use a different landing page. For
+	// product pages NO default Referer is sent: probing showed
+	// Amazon answers an order-history Referer on a product URL
+	// with a captcha page (no availability div), while the same
+	// request without a Referer returns the full product page.
+	// An explicit per-source `referer` is still honored for
+	// product pages.
 	referer := s.Referer
-	if referer == "" {
-		referer = defaultAmazonReferer(s.URL)
+	if referer == "" && isAmazonTrackingURL(url) {
+		referer = defaultAmazonReferer(url)
 	}
 	if referer != "" {
 		req.Header.Set("Referer", referer)
@@ -170,17 +187,37 @@ func (amazonFetcher) Fetch(ctx context.Context, s *Source, now time.Time) ([]Ite
 	}
 
 	status, err := parseAmazonStatus(body)
-	if err != nil {
+	if err == nil {
+		if fetchVerbose {
+			log.Printf("[%s] fetch ok: status=%q (percent=%q)", s.ID, status.Value(), status.Percent)
+		}
+		return []Item{{
+			ID:    status.Value(),
+			Title: status.Value(),
+			Body:  status.AriaLabel,
+		}}, nil
+	}
+	// Not a tracking page (or the tracking div is missing):
+	// fall through to the product parser unless the tracking
+	// parse failed for a different, specific reason (e.g. the
+	// div exists but no milestone is marked last-reached).
+	// Masking those errors behind a product-parse error would
+	// hide the real problem.
+	if !strings.Contains(err.Error(), "delivery status div not found") {
 		return nil, err
 	}
 
+	availability, title, err := parseAmazonProduct(body)
+	if err != nil {
+		return nil, err
+	}
 	if fetchVerbose {
-		log.Printf("[%s] fetch ok: status=%q (percent=%q)", s.ID, status.Value(), status.Percent)
+		log.Printf("[%s] fetch ok: availability=%q (product=%q)", s.ID, availability, title)
 	}
 	return []Item{{
-		ID:    status.Value(),
-		Title: status.Value(),
-		Body:  status.AriaLabel,
+		ID:    availability,
+		Title: availability,
+		Body:  title,
 	}}, nil
 }
 
@@ -188,8 +225,9 @@ func (amazonFetcher) Fetch(ctx context.Context, s *Source, now time.Time) ([]Ite
 // required. Cookies is optional but the tracking page
 // requires session cookies for most users; without them
 // the response is usually a sign-in redirect and the
-// fetcher returns an error from parseAmazonStatus (no
-// status div found).
+// fetcher returns an error (no status div found). Product
+// pages are visible anonymously, so cookies are optional
+// there.
 func (amazonFetcher) Validate(s *Source) error {
 	if s.URL == "" {
 		return fmt.Errorf("amazon requires url")
@@ -198,11 +236,11 @@ func (amazonFetcher) Validate(s *Source) error {
 }
 
 // Format builds a "status changed" notification. The diff
-// for an amazon source is one removed (old status) + one
-// added (new status), and the format helper surfaces both
-// so the user can see exactly what changed. The Click
-// header points at the source's URL so tapping the
-// notification opens the tracking page.
+// for an amazon source is one removed (old status/availability)
+// + one added (new status/availability), and the format helper
+// surfaces both so the user can see exactly what changed. The
+// Click header points at the source's URL so tapping the
+// notification opens the tracked page (tracking or product).
 func (amazonFetcher) Format(ctx context.Context, s *Source, added, removed []Item) Notification {
 	var oldVal, newVal string
 	if len(removed) > 0 {
@@ -231,6 +269,16 @@ func (amazonFetcher) Format(ctx context.Context, s *Source, added, removed []Ite
 		Tags:     "package",
 		Click:    s.URL,
 	}
+}
+
+// isAmazonTrackingURL reports whether rawURL looks like an
+// Amazon shipment tracking page (the gp/your-account/ship-track
+// shape). The default order-history Referer is only derived for
+// these URLs; product pages (dp, gp/product, gp/aw/d, ...) must
+// not carry it — Amazon answers those with a captcha when the
+// Referer claims the navigation came from the order history.
+func isAmazonTrackingURL(rawURL string) bool {
+	return strings.Contains(rawURL, "ship-track")
 }
 
 // defaultAmazonReferer returns a sensible default Referer
@@ -339,6 +387,81 @@ func parseAmazonStatus(body []byte) (amazonStatus, error) {
 		StepCount:   extractStepCount(ariaLabel),
 		Percent:     percent,
 	}, nil
+}
+
+// parseAmazonProduct parses an Amazon product page and returns
+// the buy-box availability text (e.g. "Only 8 left in stock.")
+// plus the product title for context. It targets the div with
+// id "availability" — the main offer's stock line — so related
+// / sponsored carousel entries (which use different markup and
+// mention their own counts) are ignored. Amazon duplicates the
+// id on desktop (two divs with the same text); the first
+// non-empty match in document order wins. Returns an error when
+// no availability text is found (sign-in/captcha page, or Amazon
+// changed the markup).
+func parseAmazonProduct(body []byte) (availability, title string, err error) {
+	doc, err := html.Parse(bytes.NewReader(body))
+	if err != nil {
+		return "", "", fmt.Errorf("parse HTML: %w", err)
+	}
+
+	availability = findAvailabilityText(doc)
+	if availability == "" {
+		return "", "", errors.New("availability not found (page may require sign-in, show a captcha, or the HTML has changed)")
+	}
+
+	title = findProductTitle(doc)
+	return availability, title, nil
+}
+
+// findAvailabilityText walks the document in order and returns
+// the normalized text of the first non-empty div with
+// id "availability". Document order matters: the main offer's
+// stock line comes before any duplicates, and carousel entries
+// don't use this id at all.
+func findAvailabilityText(n *html.Node) string {
+	var result string
+	var walk func(*html.Node) bool
+	walk = func(m *html.Node) bool {
+		if m.Type == html.ElementNode && m.Data == "div" && getAttr(m, "id") == "availability" {
+			if t := strings.TrimSpace(extractText(m)); t != "" {
+				result = t
+				return true
+			}
+		}
+		for c := m.FirstChild; c != nil; c = c.NextSibling {
+			if walk(c) {
+				return true
+			}
+		}
+		return false
+	}
+	walk(n)
+	return result
+}
+
+// findProductTitle returns the normalized text of the span with
+// id "productTitle", or "" when absent (some layouts omit it;
+// availability tracking doesn't depend on it).
+func findProductTitle(n *html.Node) string {
+	var result string
+	var walk func(*html.Node) bool
+	walk = func(m *html.Node) bool {
+		if m.Type == html.ElementNode && getAttr(m, "id") == "productTitle" {
+			if t := strings.TrimSpace(extractText(m)); t != "" {
+				result = t
+				return true
+			}
+		}
+		for c := m.FirstChild; c != nil; c = c.NextSibling {
+			if walk(c) {
+				return true
+			}
+		}
+		return false
+	}
+	walk(n)
+	return result
 }
 
 // findMilestonesDiv walks the parsed document depth-first

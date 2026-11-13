@@ -393,6 +393,45 @@ func TestAmazonFetcherFetchDefaultReferer(t *testing.T) {
 	}
 }
 
+func TestIsAmazonTrackingURL(t *testing.T) {
+	cases := []struct {
+		url  string
+		want bool
+	}{
+		{"https://www.amazon.ca/gp/your-account/ship-track?itemId=abc", true},
+		{"https://www.amazon.com/gp/your-account/ship-track?x=1", true},
+		{"https://www.amazon.ca/dp/B0D5M6NB2Z", false},
+		{"https://www.amazon.ca/gp/product/B0D5M6NB2Z", false},
+	}
+	for _, c := range cases {
+		if got := isAmazonTrackingURL(c.url); got != c.want {
+			t.Errorf("isAmazonTrackingURL(%q) = %v, want %v", c.url, got, c.want)
+		}
+	}
+}
+
+func TestAmazonFetcherFetchProductSendsNoDefaultReferer(t *testing.T) {
+	// Product pages must not carry the default order-history
+	// Referer: Amazon answers those with a captcha page when
+	// the Referer claims the navigation came from the order
+	// history (probed live: Referer → 3.7KB captcha, no
+	// Referer → full product page with the availability div).
+	var sawReferer string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sawReferer = r.Header.Get("Referer")
+		w.Write([]byte(amazonProductExampleHTML))
+	}))
+	defer srv.Close()
+
+	s := &Source{Type: "amazon", URL: srv.URL + "/dp/B0D5M6NB2Z"}
+	if _, err := (amazonFetcher{}).Fetch(context.Background(), s, time.Now()); err != nil {
+		t.Fatalf("Fetch: %v", err)
+	}
+	if sawReferer != "" {
+		t.Errorf("product fetch Referer = %q, want empty (no default for product pages)", sawReferer)
+	}
+}
+
 func TestAmazonFetcherFetchHTTPError(t *testing.T) {
 	// A 5xx response from the server must surface as a
 	// fetch error (so the user gets a high-priority
@@ -412,7 +451,8 @@ func TestAmazonFetcherFetchHTTPError(t *testing.T) {
 func TestAmazonFetcherFetchSignInRedirect(t *testing.T) {
 	// The most common real-world failure: cookies are
 	// missing/expired, Amazon returns a sign-in page that
-	// has no status div. The fetcher must return a clear
+	// has neither the tracking div nor the product
+	// availability div. The fetcher must return a clear
 	// error, not a zero value (which would silently
 	// produce a "no diff" notification and hide the
 	// problem).
@@ -424,9 +464,145 @@ func TestAmazonFetcherFetchSignInRedirect(t *testing.T) {
 	s := &Source{Type: "amazon", URL: srv.URL + "/gp/your-account/ship-track?itemId=abc"}
 	_, err := amazonFetcher{}.Fetch(context.Background(), s, time.Now())
 	if err == nil {
-		t.Fatalf("Fetch: got nil error, want error when status div is missing")
+		t.Fatalf("Fetch: got nil error, want error when neither status nor availability is present")
 	}
-	if !strings.Contains(err.Error(), "delivery status div not found") {
-		t.Errorf("error should mention missing status div, got %q", err.Error())
+	if !strings.Contains(err.Error(), "availability not found") {
+		t.Errorf("error should mention missing availability, got %q", err.Error())
+	}
+}
+
+// amazonProductExampleHTML mirrors the structure of a real
+// amazon.ca product page (see B0D5M6NB2Z): the main offer's
+// stock line lives in a div with id "availability" (duplicated
+// on desktop), while carousel entries mention their own counts
+// in unrelated markup that the parser must ignore.
+const amazonProductExampleHTML = `<!doctype html><html><body>` +
+	`<h1 id="title"><span id="productTitle">Beelink SER8 Mini PC AMD Ryzen 7 8845HS</span></h1>` +
+	`<div id="availabilityInsideBuyBox_feature_div">` +
+	`<div id="availability"><span class="a-size-base a-color-price primary-availability-message a-text-bold"> Only 8 left in stock. </span></div>` +
+	`</div>` +
+	`<div id="availability"><span class="a-size-base a-color-price primary-availability-message a-text-bold"> Only 8 left in stock. </span></div>` +
+	`<div class="carousel"><div class="_cDE_[sg-redacted]">Only 10 left in stock.</div></div>` +
+	`</body></html>`
+
+func TestParseAmazonProductExample(t *testing.T) {
+	availability, title, err := parseAmazonProduct([]byte(amazonProductExampleHTML))
+	if err != nil {
+		t.Fatalf("parseAmazonProduct: %v", err)
+	}
+	if availability != "Only 8 left in stock." {
+		t.Errorf("availability = %q, want %q", availability, "Only 8 left in stock.")
+	}
+	if title != "Beelink SER8 Mini PC AMD Ryzen 7 8845HS" {
+		t.Errorf("title = %q", title)
+	}
+}
+
+func TestParseAmazonProductVariants(t *testing.T) {
+	cases := []struct {
+		name string
+		html string
+		want string
+	}{
+		{
+			name: "in stock",
+			html: `<div id="availability"><span>In Stock.</span></div>`,
+			want: "In Stock.",
+		},
+		{
+			name: "only N left",
+			html: `<div id="availability"> Only 3 left in stock. </div>`,
+			want: "Only 3 left in stock.",
+		},
+		{
+			name: "out of stock",
+			html: `<div id="availability"><span>Currently unavailable.</span></div>`,
+			want: "Currently unavailable.",
+		},
+		{
+			name: "ignores carousel counts",
+			html: `<div id="availability"><span>Only 8 left in stock.</span></div><div class="x">Only 10 left in stock.</div>`,
+			want: "Only 8 left in stock.",
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got, _, err := parseAmazonProduct([]byte(`<!doctype html><html><body>` + c.html + `</body></html>`))
+			if err != nil {
+				t.Fatalf("parseAmazonProduct: %v", err)
+			}
+			if got != c.want {
+				t.Errorf("availability = %q, want %q", got, c.want)
+			}
+		})
+	}
+}
+
+func TestParseAmazonProductMissing(t *testing.T) {
+	_, _, err := parseAmazonProduct([]byte(`<!doctype html><html><body>Please sign in</body></html>`))
+	if err == nil {
+		t.Fatalf("parseAmazonProduct: got nil error, want error")
+	}
+	if !strings.Contains(err.Error(), "availability not found") {
+		t.Errorf("error should mention 'availability not found', got %q", err.Error())
+	}
+}
+
+func TestAmazonFetcherFetchProductIntegration(t *testing.T) {
+	// Drives the full Fetch against a test server serving
+	// product HTML: no milestones div, so the product parser
+	// must run and return the availability text as the Item.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Write([]byte(amazonProductExampleHTML))
+	}))
+	defer srv.Close()
+
+	s := &Source{
+		ID:   "beelink-ser8",
+		Name: "Beelink SER8",
+		Type: "amazon",
+		URL:  srv.URL + "/dp/B0D5M6NB2Z",
+	}
+
+	items, err := amazonFetcher{}.Fetch(context.Background(), s, time.Now())
+	if err != nil {
+		t.Fatalf("Fetch: %v", err)
+	}
+	if len(items) != 1 {
+		t.Fatalf("Fetch: got %d items, want 1", len(items))
+	}
+	if items[0].ID != "Only 8 left in stock." {
+		t.Errorf("Item.ID = %q, want %q", items[0].ID, "Only 8 left in stock.")
+	}
+	if items[0].Title != "Only 8 left in stock." {
+		t.Errorf("Item.Title = %q, want %q", items[0].Title, "Only 8 left in stock.")
+	}
+	if !strings.Contains(items[0].Body, "Beelink SER8") {
+		t.Errorf("Item.Body should contain the product title, got %q", items[0].Body)
+	}
+}
+
+func TestAmazonFetcherPrefersTrackingOverProduct(t *testing.T) {
+	// A tracking page that also (hypothetically) contains an
+	// availability div must still parse as tracking: the
+	// milestones div wins when present.
+	html := strings.Replace(amazonExampleHTML, "</body>", `<div id="availability"><span>Only 8 left in stock.</span></div></body>`, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(html))
+	}))
+	defer srv.Close()
+
+	s := &Source{Type: "amazon", URL: srv.URL + "/gp/your-account/ship-track?itemId=abc"}
+	items, err := amazonFetcher{}.Fetch(context.Background(), s, time.Now())
+	if err != nil {
+		t.Fatalf("Fetch: %v", err)
+	}
+	if len(items) != 1 {
+		t.Fatalf("Fetch: got %d items, want 1", len(items))
+	}
+	want := "Out for delivery; Step 3 of 4 (51%)"
+	if items[0].ID != want {
+		t.Errorf("Item.ID = %q, want tracking status %q", items[0].ID, want)
 	}
 }

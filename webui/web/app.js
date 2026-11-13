@@ -345,11 +345,11 @@ function renderTypeFields(src) {
     container.appendChild(hint);
   }
   // amazon-specific hint: explain why cookies are
-  // required and where to find them in the browser.
+  // required for tracking pages (but not product pages).
   if (type === "amazon") {
     const hint = document.createElement("p");
     hint.className = "hint";
-    hint.textContent = "Paste the Cookie header value from your browser's dev tools (Network tab → request → Request Headers). Without it the tracking page usually redirects to sign-in.";
+    hint.textContent = "Tracking page or product page (e.g. https://www.amazon.ca/dp/...). Tracking pages need the Cookie header value from your browser's dev tools (Network tab → request → Request Headers); product stock pages work anonymously.";
     container.appendChild(hint);
   }
   // costco-specific hint: explain the URL shape and the
