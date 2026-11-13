@@ -261,12 +261,50 @@ func (d *Daemon) runOnce(ctx context.Context, s *source.Source, r *sourceRunner,
 		// successfully fetch).
 		d.st.RecordError(s.ID, now, next(now), err)
 		d.saveState()
+		// Every fetch failure publishes a high-priority warning
+		// so the user sees it in ntfy immediately instead of
+		// discovering it later in the web UI's state view.
+		// No dedup: a repeated failure notifies again (the user
+		// explicitly wants a second notification when the same
+		// error re-fires), matching the documented "Source fetch
+		// fails → one high-priority warning notification" behavior.
+		d.notifyError(ctx, s, err)
 		return
 	}
 	if err := check.One(ctx, d.ntfy, d.st, s, items, now, next(now), d.verbose); err != nil {
 		log.Printf("[%s] check failed: %v", s.ID, err)
 	}
 	d.saveState()
+}
+
+// notifyError publishes a high-priority warning for a fetch
+// failure. It uses the source's resolved topic (per-source
+// override or the global default) so error alerts route the
+// same way as change notifications. A publish failure is logged
+// but not returned — the error is already in state, and the
+// next tick will try again with a fresh notification.
+func (d *Daemon) notifyError(ctx context.Context, s *source.Source, fetchErr error) {
+	if d.ntfy == nil {
+		return
+	}
+	n := source.Notification{
+		Title:    fmt.Sprintf("⚠️ %s: check failed", s.Name),
+		Body:     fmt.Sprintf("Check failed for %s\n\nError: %v\n\nSource: %s\n", s.Name, fetchErr, s.URL),
+		Priority: "high",
+		Tags:     "warning",
+		Click:    check.ClickURLFor(s, nil),
+	}
+	topic := s.ResolvedTopic(d.ntfy.Topic())
+	if d.verbose {
+		log.Printf("[%s] notify attempt (error): topic=%s title=%q", s.ID, topic, n.Title)
+	}
+	if err := d.ntfy.PublishTo(ctx, topic, n); err != nil {
+		log.Printf("[%s] error notify failed: %v", s.ID, err)
+		return
+	}
+	if d.verbose {
+		log.Printf("[%s] error notify ok", s.ID)
+	}
 }
 
 // saveState writes the in-memory state to disk. Errors are

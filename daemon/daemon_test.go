@@ -2,11 +2,16 @@ package daemon
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"checkdiff/config"
 	"checkdiff/notify"
+	"checkdiff/schedule"
 	"checkdiff/source"
 	"checkdiff/state"
 )
@@ -401,4 +406,92 @@ func TestDaemonReloadBeforeStartIsNoOp(t *testing.T) {
 	}, notify.New("https://ntfy.sh", "test"), false)
 	// Must not panic.
 	d.Reload(cfg)
+}
+
+// errorNtfyStub spins up an httptest server that records error
+// notification publishes (path, Title, Priority, Tags headers).
+// It returns the client pointed at the stub plus pointers to the
+// recorded values for assertions.
+func errorNtfyStub(t *testing.T, defaultTopic string) (*notify.Client, *int32, *string, *string, *string, *string) {
+	t.Helper()
+	var hits int32
+	var lastPath, lastTitle, lastPriority, lastTags string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&hits, 1)
+		lastPath = r.URL.Path
+		lastTitle = r.Header.Get("Title")
+		lastPriority = r.Header.Get("Priority")
+		lastTags = r.Header.Get("Tags")
+		w.WriteHeader(200)
+	}))
+	t.Cleanup(srv.Close)
+	return notify.New(srv.URL, defaultTopic), &hits, &lastPath, &lastTitle, &lastPriority, &lastTags
+}
+
+func TestDaemonRunOnceNotifiesOnFetchError(t *testing.T) {
+	// An unsupported source type makes source.Fetch fail
+	// immediately (no network). runOnce must publish one
+	// high-priority warning and record the error in state
+	// without touching items_seen.
+	ntfy, hits, _, lastTitle, lastPriority, lastTags := errorNtfyStub(t, "default-topic")
+	st := &state.State{Version: state.CurrentVersion, Sources: map[string]*state.SourceState{}}
+	cfg := &config.Config{Check: config.CheckConfig{Interval: "1h"}}
+	d := NewDaemon(cfg, st, ntfy, false)
+	s := &source.Source{ID: "bad", Name: "bad source", Type: "nope", URL: "https://example.com"}
+	next, err := schedule.Parse("1h")
+	if err != nil {
+		t.Fatalf("schedule.Parse: %v", err)
+	}
+	d.runOnce(context.Background(), s, &sourceRunner{runNowCh: make(chan struct{}, 1)}, next)
+	if got := atomic.LoadInt32(hits); got != 1 {
+		t.Fatalf("publish hits = %d, want 1 (fetch error must notify)", got)
+	}
+	if !strings.Contains(*lastTitle, "check failed") {
+		t.Errorf("Title = %q, want it to contain %q", *lastTitle, "check failed")
+	}
+	if *lastPriority != "high" {
+		t.Errorf("Priority = %q, want high", *lastPriority)
+	}
+	if *lastTags != "warning" {
+		t.Errorf("Tags = %q, want warning", *lastTags)
+	}
+	ss := st.Snapshot("bad")
+	if ss == nil || ss.Record == nil || ss.Record.LastError == "" {
+		t.Errorf("state should record last_error after fetch failure, got %+v", ss)
+	}
+}
+
+func TestDaemonRunOnceNotifiesTwiceOnRepeatError(t *testing.T) {
+	// The same error re-firing must notify again (no dedup):
+	// two consecutive failures produce two notifications.
+	ntfy, hits, _, _, _, _ := errorNtfyStub(t, "default-topic")
+	st := &state.State{Version: state.CurrentVersion, Sources: map[string]*state.SourceState{}}
+	cfg := &config.Config{Check: config.CheckConfig{Interval: "1h"}}
+	d := NewDaemon(cfg, st, ntfy, false)
+	s := &source.Source{ID: "bad", Name: "bad source", Type: "nope", URL: "https://example.com"}
+	next, _ := schedule.Parse("1h")
+	r := &sourceRunner{runNowCh: make(chan struct{}, 1)}
+	d.runOnce(context.Background(), s, r, next)
+	d.runOnce(context.Background(), s, r, next)
+	if got := atomic.LoadInt32(hits); got != 2 {
+		t.Errorf("publish hits = %d, want 2 (repeat error must notify again)", got)
+	}
+}
+
+func TestDaemonErrorNotifyRespectsPerSourceTopic(t *testing.T) {
+	// A source with its own topic must publish the error
+	// warning there, not on the client's default topic.
+	ntfy, hits, lastPath, _, _, _ := errorNtfyStub(t, "default-topic")
+	st := &state.State{Version: state.CurrentVersion, Sources: map[string]*state.SourceState{}}
+	cfg := &config.Config{Check: config.CheckConfig{Interval: "1h"}}
+	d := NewDaemon(cfg, st, ntfy, false)
+	s := &source.Source{ID: "bad", Name: "bad source", Type: "nope", URL: "https://example.com", Topic: "my-channel"}
+	next, _ := schedule.Parse("1h")
+	d.runOnce(context.Background(), s, &sourceRunner{runNowCh: make(chan struct{}, 1)}, next)
+	if got := atomic.LoadInt32(hits); got != 1 {
+		t.Fatalf("publish hits = %d, want 1", got)
+	}
+	if *lastPath != "/my-channel" {
+		t.Errorf("published path = %q, want /my-channel", *lastPath)
+	}
 }
