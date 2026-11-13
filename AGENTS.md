@@ -69,13 +69,14 @@ plumbing looks end-to-end.
 
 ```sh
 make build           # compile ./bin/checkdiff
-go test ./...        # 217 tests, ~1s
+go test ./...        # ~300 tests, ~1s
 go vet ./...         # must be clean before commit
 gofmt -l .           # no output = nothing to reformat
 ```
 
-CI: there's no CI file in the repo. The user runs the
-three commands above locally before merging.
+CI (`.github/workflows/ci.yml`) runs build + vet + gofmt +
+test on every push and PR. The commands above are the local
+equivalent — run them before merging.
 
 ## Commit / PR conventions
 
