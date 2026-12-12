@@ -310,6 +310,7 @@ function renderTypeFields(src) {
     page_llm: ["selector", "prompt", "llm_model"],
     nfvl: ["league_id", "team_id", "client_id"],
     costco: [],
+    parcel: ["tracking_no", "server_name"],
   }[type] || [];
   for (const f of fields) {
     const label = document.createElement("label");
@@ -320,6 +321,14 @@ function renderTypeFields(src) {
     input.value = src?.[f] || "";
     label.appendChild(input);
     container.appendChild(label);
+  }
+  // parcel-specific hint: where the numbers go and what a
+  // notification looks like.
+  if (type === "parcel") {
+    const hint = document.createElement("p");
+    hint.className = "hint";
+    hint.textContent = "tracking_no holds the shipment number(s), comma or newline separated. server_name defaults to shipper.ubismartparcel.com (UBI); use your forwarder's shipper host. Each new scan notifies; link is where the notification clicks through (e.g. a 17track page).";
+    container.appendChild(hint);
   }
   // page_llm-specific hint: explain the selector default and
   // that the notification text comes from the LLM.

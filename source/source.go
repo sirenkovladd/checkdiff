@@ -95,6 +95,13 @@ type Source struct {
 	TeamID   int `toml:"team_id,omitempty" json:"team_id,omitempty"`
 	ClientID int `toml:"client_id,omitempty" json:"client_id,omitempty"`
 
+	// Parcel-specific: the shipment number(s) to watch
+	// (comma or newline separated) and the eTower shipper
+	// portal host they belong to. ServerName defaults to the
+	// UBI portal; other forwarders on eTower send their own.
+	TrackingNo string `toml:"tracking_no,omitempty" json:"tracking_no,omitempty"`
+	ServerName string `toml:"server_name,omitempty" json:"server_name,omitempty"`
+
 	// Topic overrides the global [ntfy].topic for this source,
 	// routing its notifications to a separate ntfy channel.
 	// Optional — empty (or whitespace-only) means "use the
@@ -264,6 +271,7 @@ var registry = map[string]Fetcher{
 	"github_trending": githubTrendingFetcher{},
 	"page_llm":        pageLLMfetcher{},
 	"nfvl":            nfvlFetcher{},
+	"parcel":          parcelFetcher{},
 }
 
 // SupportedTypes returns the registered type names, useful for
