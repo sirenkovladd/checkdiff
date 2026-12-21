@@ -168,7 +168,7 @@ func (githubTrendingFetcher) Format(_ context.Context, s *Source, added, _ []Ite
 		if len(repos) == 0 {
 			continue
 		}
-		fmt.Fprintf(&b, "\n%s:\n", strings.Title(window))
+		fmt.Fprintf(&b, "\n%s:\n", strings.ToUpper(window[:1])+window[1:])
 		for _, it := range repos {
 			title := it.Title
 			if title == "" {
