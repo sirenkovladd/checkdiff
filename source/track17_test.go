@@ -222,7 +222,7 @@ func TestTrack17FetchItems(t *testing.T) {
 	if !strings.Contains(ev.Title, "Shenzhen") || !strings.Contains(ev.Title, "Parcel processed") {
 		t.Errorf("event title = %q", ev.Title)
 	}
-	if ev.Link != "https://t.17track.net/en#nums=1222622033378399" {
+	if ev.Link != "https://t.17track.net/en#nums=1222622033378399&fc=190086&sc=0" {
 		t.Errorf("event link = %q", ev.Link)
 	}
 
@@ -239,8 +239,10 @@ func TestTrack17FetchItems(t *testing.T) {
 	if _, ok := byID[metaID]; !ok {
 		t.Errorf("missing meta item %q", metaID)
 	}
-	if _, ok := byID["track17:RR123456789CN:parcel|3011"]; !ok {
+	if second, ok := byID["track17:RR123456789CN:parcel|3011"]; !ok {
 		t.Errorf("missing second parcel marker; got %v", keysOf(byID))
+	} else if second.Link != "https://t.17track.net/en#nums=RR123456789CN&fc=3011&sc=0" {
+		t.Errorf("second parcel link = %q", second.Link)
 	}
 
 	// First item for parcel #1 must be its newest event.
@@ -333,7 +335,7 @@ func TestTrack17Format(t *testing.T) {
 		ID:    "track17:1222622033378399:event|2026-12-21T02:43:00Z|InTransit_Other|Shenzhen",
 		Title: "1222622033378399 · 2026-12-21 10:43 · Shenzhen · Parcel processed at Shenzhen Sorting Centre.",
 		Body:  "Parcel processed at Shenzhen Sorting Centre. (Wanb Express)",
-		Link:  "https://t.17track.net/en#nums=1222622033378399",
+		Link:  "https://t.17track.net/en#nums=1222622033378399&fc=190086&sc=0",
 	}
 	st := Item{
 		ID:    "track17:1222622033378399:status|InTransit|InTransit_Other",

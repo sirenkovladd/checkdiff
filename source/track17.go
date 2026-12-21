@@ -371,6 +371,17 @@ func cookieValue(cookies, name string) string {
 	return ""
 }
 
+// track17Link builds the 17TRACK tracking URL with the carrier
+// codes so 17TRACK does not have to re-detect the carrier (its
+// auto-detection often misses Chinese forwarders like Wanb).
+func track17Link(num string, firstCar, secondCar int) string {
+	link := "https://t.17track.net/en#nums=" + num
+	if firstCar > 0 {
+		link += fmt.Sprintf("&fc=%d&sc=%d", firstCar, secondCar)
+	}
+	return link
+}
+
 // track17BuildItems turns the list rows and detail payloads into
 // diffable Items: events (newest first), status, memo/tag, and
 // a parcel-added marker.
@@ -390,7 +401,7 @@ func track17BuildItems(parcels []track17Parcel, details map[string]track17Detail
 		if num == "" {
 			continue
 		}
-		link := "https://t.17track.net/en#nums=" + num
+		link := track17Link(num, p.FirstCar, p.SecondCar)
 		d := details[num]
 		status := strings.TrimSpace(d.Shipment.LatestStatus.Status)
 		subStatus := strings.TrimSpace(d.Shipment.LatestStatus.SubStatus)
