@@ -272,6 +272,7 @@ var registry = map[string]Fetcher{
 	"page_llm":        pageLLMfetcher{},
 	"nfvl":            nfvlFetcher{},
 	"parcel":          parcelFetcher{},
+	"track17":         track17Fetcher{},
 }
 
 // SupportedTypes returns the registered type names, useful for

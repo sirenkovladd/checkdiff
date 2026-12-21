@@ -67,7 +67,7 @@ Raw curl is still fine for external consumers; the endpoints are
 `GET /api/sources/<id>/content` shapes by type:
 
 - `json_value` / `amazon` / `page_llm`: `{"type": ..., "value": "<current text>"}`
-- `html` / `json`: `{"type": ..., "items": [{"id": ..., "title": ...}]}`
+- `html` / `json` / `track17`: `{"type": ..., "items": [{"id": ..., "title": ...}]}`
 - `github_file`: the same as `html`/`json` plus a `commit` object
 
 `GET /api/overview` returns `{"sources": [...], "state": {...},
@@ -224,6 +224,7 @@ script the needle out of the saved file.
 | `costco`          | search URL with a `keyword` param — watches the typeahead suggestions                          |
 | `github_trending` | `url` is the trending page; `forget_after` (default 720h) bounds the seen-cache                |
 | `nfvl`            | `league_id`, `team_id`, `client_id` (default 2768) — esportsdesk schedule                      |
+| `track17`         | 17TRACK buyer account watcher; `cookies` (required, logged-in admin.17track.net Cookie header), `url` defaults to the buyer shipment page, `link` optional — every attached parcel's events/status/memo notify |
 | `page_llm`        | `selector` (default "main"), `prompt`, `llm_model` — one LLM summary per content change        |
 
 All types accept `url`, `check_interval` (Go duration ≥ 15s or a

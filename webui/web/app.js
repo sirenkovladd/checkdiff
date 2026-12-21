@@ -311,6 +311,7 @@ function renderTypeFields(src) {
     nfvl: ["league_id", "team_id", "client_id"],
     costco: [],
     parcel: ["tracking_no", "server_name"],
+    track17: ["cookies"],
   }[type] || [];
   for (const f of fields) {
     const label = document.createElement("label");
@@ -328,6 +329,12 @@ function renderTypeFields(src) {
     const hint = document.createElement("p");
     hint.className = "hint";
     hint.textContent = "tracking_no holds the shipment number(s), comma or newline separated. server_name defaults to shipper.ubismartparcel.com (UBI); use your forwarder's shipper host. Each new scan notifies; link is where the notification clicks through (e.g. a 17track page).";
+    container.appendChild(hint);
+  }
+  if (type === "track17") {
+    const hint = document.createElement("p");
+    hint.className = "hint";
+    hint.textContent = "Watches every parcel in a 17TRACK buyer account. cookies must be the admin.17track.net Cookie header (uid, _yq_rc_, csrf_token); run ~/ai/scripts/track17 --refresh to sync it from Brave. New events, status changes, memo/category edits, and newly attached parcels notify.";
     container.appendChild(hint);
   }
   // page_llm-specific hint: explain the selector default and
