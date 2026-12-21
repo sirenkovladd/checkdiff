@@ -20,6 +20,10 @@ jobs:
       - name: vet
         run: go vet ./...
 
+      # staticcheck v0.6.1 cannot read go1.27 export data; pinned dev build works.
+      - name: staticcheck
+        run: go run honnef.co/go/tools/cmd/staticcheck@v0.7.0-0.dev.0.20261024224503-8371db75e9da ./...
+
       - name: gofmt
         run: test -z "$(gofmt -l .)"
 
