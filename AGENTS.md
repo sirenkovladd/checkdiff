@@ -2,8 +2,8 @@
 
 `checkdiff` polls URLs/files on a schedule and sends an ntfy
 notification when something changes. It is implemented in
-[Blood](https://blood-lang.org/) 0.0.27 (`blood/`), with a small
-embedded web UI (`webui/web/`) and a token-protected JSON API. The
+[Blood](https://blood-lang.org/) 0.0.27 (`src/`), with a small
+embedded web UI (`web/`) and a token-protected JSON API. The
 old Go implementation was removed; its history remains in git and the
 benchmark snapshot is in [`docs/comparison.md`](docs/comparison.md).
 
@@ -14,24 +14,27 @@ benchmark snapshot is in [`docs/comparison.md`](docs/comparison.md).
 ## Layout
 
 ```
-blood/
+src/                 Blood package (package.blood + package.lock)
   main.blood         entry point, flags, layer wiring, listener loop
   store.blood        shared state, API backend, check execution, state flush
   scheduler.blood    background scheduler dispatching due sources via PoolTasks
-  fetchers.blood     source fetchers + type dispatch (html parser here too)
+  fetchers.blood     source fetchers + type dispatch (HTML parser here too)
   amazon.blood       Amazon headers/interstitial/milestone/product parsing
   llm.blood          page_llm OpenAI/Responses/Anthropic clients + sentinel
   state.blood        state v2 serialization, v1 migration, trending TTL
   config.blood       TOML parse/write, defaults, validation
   types.blood        Source/Config/State/Notification/Data structs
   api.blood          HTTP routes + static UI asset responses
-  serialize/parse_req/format/html_parse/jsonutil/http_util/notify/schedule
+  serialize.blood / parse_req.blood / format.blood
+  html_parse.blood / jsonutil.blood / http_util.blood / notify.blood / schedule.blood
+  assets.blood       generated embedded UI assets (from web/)
   core_tests.blood   unit tests
-  gen_assets.py      embeds webui/web into assets.blood
+web/                 index.html, app.js, style.css, favicons
+scripts/
   build-linux.sh     static musl Linux x86-64 build via zig cc
-webui/web/           index.html, app.js, style.css, favicons
-scripts/checkdiff-api  SSH/API wrapper for the deployed daemon
-contrib/checkdiff.service  systemd user unit (BLOOD_THREADS=32)
+  checkdiff-api      SSH/API wrapper for the deployed daemon
+  gen_assets.py      web/ -> src/assets.blood
+deploy/checkdiff.service  systemd user unit (BLOOD_THREADS=32)
 deploy.sh            build + deploy to luiscup
 docs/operating.md    runbook for the live instance
 docs/comparison.md   historical Go-vs-Blood benchmark
@@ -43,27 +46,27 @@ docs/comparison.md   historical Go-vs-Blood benchmark
   [`docs/operating.md`](docs/operating.md). Do not change fetchers for
   a configuration issue.
 - **Adding/changing a fetcher or server behavior?** Read the relevant
-  `blood/*.blood` files; `blood/amazon.blood` is a good example of a
-  type-specific parser, `blood/fetchers.blood` holds dispatch and HTTP
+  `src/*.blood` files; `src/amazon.blood` is a good example of a
+  type-specific parser, `src/fetchers.blood` holds dispatch and HTTP
   fetchers.
 
 ## Adding a new source type
 
-1. Add type-specific fields to `Source` in `blood/types.blood`
+1. Add type-specific fields to `Source` in `src/types.blood`
    (`new_source`, `clone_source`).
-2. Parse/write/validate/default fields in `blood/config.blood`
+2. Parse/write/validate/default fields in `src/config.blood`
    (`parse_source_toml`, `write_config_toml`, `validate_source`,
    `apply_source_defaults`), and the JSON source body in
-   `blood/parse_req.blood` + `blood/serialize.blood`.
-3. Implement the fetcher in `blood/fetchers.blood` (or its own
+   `src/parse_req.blood` + `src/serialize.blood`.
+3. Implement the fetcher in `src/fetchers.blood` (or its own
    `.blood` file in the same package), and add a dispatch arm to
-   `fetch_source`. Use the shared HTTP helpers in `blood/http_util.blood`
-   (redirects are followed there) and `blood/html_parse.blood`.
-4. Update formatting/content handling in `blood/format.blood` /
-   `blood/store.blood` if it is a single-value or special type.
-5. Add fields/UI in `webui/web/index.html` + `app.js`, then run
-   `python3 blood/gen_assets.py` to regenerate `blood/assets.blood`.
-6. Add unit tests to `blood/core_tests.blood`.
+   `fetch_source`. Use the shared HTTP helpers in `src/http_util.blood`
+   (redirects are followed there) and `src/html_parse.blood`.
+4. Update formatting/content handling in `src/format.blood` /
+   `src/store.blood` if it is a single-value or special type.
+5. Add fields/UI in `web/index.html` + `app.js`, then run
+   `python3 scripts/gen_assets.py` to regenerate `src/assets.blood`.
+6. Add unit tests to `src/core_tests.blood`.
 7. Update the source-type tables in `README.md` and
    `docs/operating.md`.
 
@@ -84,17 +87,14 @@ Direct commands:
 
 ```sh
 export PATH="$HOME/.local/blood:$PATH"
-cd blood
-blood check
-blood test
-blood lint
-./build-linux.sh ../bin/checkdiff
+(cd src && blood check && blood test && blood lint)
+scripts/build-linux.sh bin/checkdiff
 ```
 
-`build-linux.sh` needs zig 0.17.x (from mise or `PATH`) and wraps
+`scripts/build-linux.sh` needs zig 0.17.x (from mise or `PATH`) and wraps
 `zig cc` for `x86_64-linux-musl`; override `ZIG_TARGET=x86_64-linux-gnu`
-for glibc. Run `python3 blood/gen_assets.py` after any `webui/web`
-change (it regenerates `blood/assets.blood`).
+for glibc. Run `python3 scripts/gen_assets.py` after any `web/`
+change (it regenerates `src/assets.blood`).
 
 CI is not configured after the Go removal; run the checks above before
 committing.
@@ -112,8 +112,8 @@ committing.
 ./deploy.sh
 ```
 
-Builds the static Blood Linux binary with `blood/build-linux.sh`,
-uploads the binary + `contrib/checkdiff.service` to the `luiscup` SSH
+Builds the static Blood Linux binary with `scripts/build-linux.sh`,
+uploads the binary + `deploy/checkdiff.service` to the `luiscup` SSH
 alias, installs to `~/bin/checkdiff`, and restarts the systemd user
 service. It does **not** touch the server's config/state — manage
 those through the API/UI ([`docs/operating.md`](docs/operating.md)).

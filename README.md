@@ -12,7 +12,7 @@ web UI and a token-protected JSON API.
 
 Requirements: [Blood](https://blood-lang.org/) 0.0.27
 (`~/.local/blood/blood` or on `PATH`), and `zig` 0.17.x for the Linux
-cross-build (`build-linux.sh` wraps `zig cc` because Blood's
+cross-build (`scripts/build-linux.sh` wraps `zig cc` because Blood's
 `linux-x64` target expects a Linux clang/sysroot). `gh` is required
 only for `github_file` sources.
 
@@ -20,10 +20,10 @@ only for `github_file` sources.
 export PATH="$HOME/.local/blood:$PATH"
 
 # Native build for this machine (or use make build)
-cd blood && blood build --release -o ../bin/checkdiff
+(cd src && blood build --release -o ../bin/checkdiff)
 
 # Check, test, lint
-cd blood
+cd src
 blood check
 blood test
 blood lint
@@ -35,9 +35,8 @@ blood lint
 ```
 
 A native release binary must be built on the target OS; `make build`
-builds for the host, while `make linux` (or
-`blood/build-linux.sh ../bin/checkdiff`) produces the static Linux
-x86-64 binary used in production.
+builds for the host, while `make linux` (or `scripts/build-linux.sh bin/checkdiff`) produces the
+static Linux x86-64 binary used in production.
 
 CLI flags: `-config PATH`, `-state PATH`, `-gh PATH` (explicit `gh`
 binary for `github_file`), `-v` (fetch/result/error logs). Both
@@ -50,8 +49,8 @@ binary for `github_file`), `-v` (fetch/result/error logs). Both
 ```
 
 `deploy.sh` builds the static Blood Linux binary with
-`blood/build-linux.sh`, uploads it and
-[`contrib/checkdiff.service`](contrib/checkdiff.service) to the
+`scripts/build-linux.sh`, uploads it and
+[`deploy/checkdiff.service`](deploy/checkdiff.service) to the
 `luiscup` SSH target, installs the binary to `~/bin/checkdiff`, and
 restarts the systemd user service. It does **not** touch the server's
 config or state. The service sets `Environment=BLOOD_THREADS=32`
@@ -230,36 +229,46 @@ per scheduler batch and on shutdown (which also updates top-level
 
 ```
 checkdiff/
-├── blood/                   # Blood implementation
-│   ├── main.blood           # entry point, service wiring, listener loop
-│   ├── store.blood          # Data store, API backend, check execution
-│   ├── scheduler.blood      # background scheduler + PoolTasks dispatch
-│   ├── fetchers.blood       # source fetchers + dispatch
-│   ├── amazon.blood         # Amazon interstitial/milestone parser
-│   ├── llm.blood            # page_llm clients + sentinel detection
-│   ├── state.blood          # state v2, v1 migration, trending TTL
-│   ├── config.blood         # TOML parse/write, defaults, validation
-│   ├── types.blood          # shared structs
-│   ├── api.blood            # routes + static UI serving
-│   ├── assets.blood         # generated embedded web UI assets
-│   ├── core_tests.blood     # unit tests
-│   ├── build-linux.sh       # zig cc static linux/amd64 build
-│   ├── gen_assets.py        # webui/web -> assets.blood
-│   └── package.blood/lock   # Blood deps
-├── webui/web/               # index.html, app.js, style.css, favicons
+├── src/                      # Blood package
+│   ├── package.blood         # package/entry definition + deps
+│   ├── package.lock          # locked dependencies
+│   ├── main.blood            # entry point, wiring, listener loop
+│   ├── store.blood           # shared state, API backend, check execution, flush
+│   ├── scheduler.blood       # background scheduler + PoolTasks dispatch
+│   ├── fetchers.blood        # source fetchers + dispatch
+│   ├── amazon.blood          # Amazon interstitial/milestone/product parsing
+│   ├── llm.blood             # page_llm clients + sentinel detection
+│   ├── state.blood           # state v2, v1 migration, trending TTL
+│   ├── config.blood          # TOML parse/write, defaults, validation
+│   ├── types.blood           # shared structs
+│   ├── api.blood             # HTTP routes + static UI serving
+│   ├── serialize.blood       # JSON serializers
+│   ├── parse_req.blood       # source/settings request parsing
+│   ├── format.blood          # notification formatting
+│   ├── html_parse.blood      # HTML selector/text extraction
+│   ├── jsonutil.blood        # JSON path helpers
+│   ├── http_util.blood       # shared HTTP helpers (redirect-following)
+│   ├── notify.blood          # ntfy publishing
+│   ├── schedule.blood        # duration + cron next-run parsing
+│   ├── assets.blood          # generated embedded UI assets
+│   └── core_tests.blood      # unit tests
+├── web/                      # index.html, app.js, style.css, favicons
+├── scripts/
+│   ├── build-linux.sh        # static musl Linux x86-64 build via zig cc
+│   ├── checkdiff-api         # SSH/API wrapper for the deployed daemon
+│   └── gen_assets.py         # web/ -> src/assets.blood
+├── deploy/
+│   └── checkdiff.service     # systemd user unit (BLOOD_THREADS=32)
 ├── docs/
-│   ├── operating.md         # runbook for the deployed instance
-│   └── comparison.md        # historical Go-vs-Blood benchmark
-├── scripts/checkdiff-api    # SSH/API ops wrapper
-├── contrib/checkdiff.service
-├── deploy.sh                # build + deploy to luiscup
+│   ├── operating.md          # runbook for the deployed instance
+│   └── comparison.md         # historical Go-vs-Blood benchmark
+├── deploy.sh                 # build + deploy to luiscup
 ├── Makefile
 └── README.md
 ```
 
-Edit `webui/web/*` and run `python3 blood/gen_assets.py` to regenerate
-`blood/assets.blood`; run Blood checks/tests/lint from `blood/`.
-
+Edit `web/*` and run `python3 scripts/gen_assets.py` to regenerate
+`src/assets.blood`; run Blood commands from `src/` (or use `make`).
 ## Design notes and limits
 
 - **Single static binary, no external scheduler.** A background

@@ -21,12 +21,7 @@ REMOTE_SERVICE='~/.config/systemd/user/checkdiff.service'
 # by hand). This script builds the Blood Linux binary and ships it
 # with the systemd unit, then restarts the service.
 LOCAL_BIN="bin/checkdiff"
-LOCAL_SERVICE="contrib/checkdiff.service"
-
-if [ ! -x "$LOCAL_BIN" ]; then
-  echo "error: $LOCAL_BIN not found or not executable; run 'make build' first" >&2
-  exit 1
-fi
+LOCAL_SERVICE="deploy/checkdiff.service"
 
 if [ ! -f "$LOCAL_SERVICE" ]; then
   echo "error: $LOCAL_SERVICE not found" >&2
@@ -34,12 +29,15 @@ if [ ! -f "$LOCAL_SERVICE" ]; then
 fi
 
 echo "Building Blood binary for linux/amd64..."
-if [ ! -x blood/build-linux.sh ]; then
-  echo "error: blood/build-linux.sh not found or not executable" >&2
+if [ ! -x scripts/build-linux.sh ]; then
+  echo "error: scripts/build-linux.sh not found or not executable" >&2
   exit 1
 fi
-mkdir -p bin
-(cd blood && ./build-linux.sh "../$LOCAL_BIN")
+./scripts/build-linux.sh "$LOCAL_BIN"
+if [ ! -x "$LOCAL_BIN" ]; then
+  echo "error: $LOCAL_BIN was not built" >&2
+  exit 1
+fi
 
 # Compute local SHA-256 (always 64 hex chars).
 LOCAL_BIN_SHA=$(shasum -a 256 "$LOCAL_BIN" | awk '{print $1}')

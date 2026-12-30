@@ -1,13 +1,17 @@
 #!/usr/bin/env bash
 # Cross-compile the Blood checkdiff server for Linux x86-64.
-# Needs: blood 0.0.27 on PATH and zig 0.17.x on PATH (zig cc provides the
-# Linux libc/sysroot). Defaults to a static musl binary; set
+# Needs: blood 0.0.27 and zig 0.17.x (zig cc provides the Linux
+# libc/sysroot). Defaults to a static musl binary; set
 # ZIG_TARGET=x86_64-linux-gnu for a glibc build.
 set -euo pipefail
 
-cd "$(dirname "$0")"
-
-out="${1:-/tmp/checkdiff-blood-linux}"
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+out="${1:-$ROOT/bin/checkdiff}"
+case "$out" in
+  /*) ;;
+  *) out="$PWD/$out" ;;
+esac
+mkdir -p "$(dirname "$out")"
 zig_target="${ZIG_TARGET:-x86_64-linux-musl}"
 
 zig="${ZIG:-}"
@@ -60,6 +64,7 @@ exec "$zig" cc -target $zig_target "\${args[@]}"
 WRAP
 chmod +x "$wrapper"
 
+cd "$ROOT/src"
 BLOOD_CC="$wrapper" "$blood_bin" build --release --target linux-x64 -o "$out"
 echo "built $out:"
 file "$out"

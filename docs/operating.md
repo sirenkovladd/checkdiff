@@ -203,7 +203,7 @@ extractor currently sees.
 
 An Amazon source reporting `availability not found` on a ~4 KB body is
 usually the "continue shopping" bot-check, which the `amazon` fetcher
-clears on its own (`blood/amazon.blood`). Real captchas and sign-in
+clears on its own (`src/amazon.blood`). Real captchas and sign-in
 redirects still need `cookies`.
 
 Known cases in this deployment: `amazon` needs session cookies;
@@ -244,15 +244,15 @@ script the needle out of the saved file.
 
 All types accept `url`, `check_interval` (duration ≥ 15s or a 5-field
 cron expression), `enabled`, `link`, `topic`, `ignore_removals`,
-`hide_source`. Schema lives in `blood/types.blood` and
-`blood/config.blood`.
+`hide_source`. Schema lives in `src/types.blood` and
+`src/config.blood`.
 
 ## Notification shape
 
-Every diff produces a `Notification` (`blood/types.blood`, formatted
-in `blood/format.blood`): `title`, `body`, `priority` (`default`, or
+Every diff produces a `Notification` (`src/types.blood`, formatted
+in `src/format.blood`): `title`, `body`, `priority` (`default`, or
 `high` for a 5+ item diff), `tags` (e.g. `loudspeaker`), and `click`.
-`blood/notify.blood` maps these to ntfy headers. Keep `body` readable
+`src/notify.blood` maps these to ntfy headers. Keep `body` readable
 as both plain text and Markdown — a link in it is tappable in the ntfy
 UI.
 
