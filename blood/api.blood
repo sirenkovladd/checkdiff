@@ -1,0 +1,115 @@
+namespace checkdiff
+
+fn err_response(e: Err) -> http.Response {
+    let status: u16 = match e {
+        Err.BadRequest { .. } => 400u16,
+        Err.NotFound { .. } => 404u16,
+        Err.Server { .. } => 500u16,
+    }
+    let msg = err_text(e)
+    http.Response.text(status, "${msg}\n")
+}
+
+fn query_token(q: str) -> str {
+    for part in q.split("&") {
+        if part.starts_with("token=") {
+            return part[6u64..].clone()
+        }
+    }
+    ""
+}
+
+layer Api: http.App needs { Store } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/", 1)?
+        b.add(.Get, "/style.css", 2)?
+        b.add(.Get, "/app.js", 3)?
+        b.add(.Get, "/favicon.svg", 4)?
+        b.add(.Get, "/favicon.ico", 5)?
+        b.add(.Get, "/api/state", 10)?
+        b.add(.Get, "/api/config", 11)?
+        b.add(.Get, "/api/overview", 12)?
+        b.add(.Get, "/api/sources", 13)?
+        b.add(.Post, "/api/sources", 14)?
+        b.add(.Put, "/api/sources/{id}", 15)?
+        b.add(.Delete, "/api/sources/{id}", 16)?
+        b.add(.Get, "/api/sources/{id}/content", 17)?
+        b.add(.Post, "/api/sources/{id}/run", 18)?
+        b.add(.Put, "/api/settings", 19)?
+        b.add(.Post, "/api/rotate-token", 20)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) { return answer }
+        let rid = req.route_id
+        if rid == 1u32 { return http.Response.text(200, UI_INDEX.clone()).with_content_type("text/html; charset=utf-8") }
+        if rid == 2u32 { return http.Response.text(200, UI_CSS.clone()).with_content_type("text/css; charset=utf-8") }
+        if rid == 3u32 { return http.Response.text(200, UI_JS.clone()).with_content_type("text/javascript; charset=utf-8") }
+        if rid == 4u32 { return http.Response.text(200, UI_FAVICON_SVG.clone()).with_content_type("image/svg+xml") }
+        if rid == 5u32 {
+            match try std.enc.hex_decode_vec(UI_FAVICON_ICO_HEX) {
+                .Ok(bytes) => return http.Response.bytes(200, bytes).with_content_type("image/x-icon"),
+                .Err(_) => return http.Response.text(404, "not found\n"),
+            }
+        }
+        if rid < 10u32 { return http.Response.text(404, "not found\n") }
+        let token = match req.bearer() {
+            .Some(t) => t,
+            .None => query_token(std.text.from_utf8_slice(req.query()) ?? ""),
+        }
+        if !Store.check_auth(token) {
+            return http.Response.text(401, "unauthorized\n")
+        }
+        let id = req.param(0) ?? ""
+        let body = std.text.from_utf8_slice(req.body_bytes()) ?? ""
+        match rid {
+            10u32 => http.Response.text(200, Store.api_state()).with_content_type("application/json"),
+            11u32 => http.Response.text(200, Store.api_config()).with_content_type("application/json"),
+            12u32 => http.Response.text(200, Store.api_overview()).with_content_type("application/json"),
+            13u32 => http.Response.text(200, Store.api_sources()).with_content_type("application/json"),
+            14u32 => {
+                match try Store.api_create_source(body) {
+                    .Ok(v) => http.Response.text(201, v).with_content_type("application/json"),
+                    .Err(e) => err_response(e),
+                }
+            },
+            15u32 => {
+                match try Store.api_update_source(id, body) {
+                    .Ok(v) => http.Response.text(200, v).with_content_type("application/json"),
+                    .Err(e) => err_response(e),
+                }
+            },
+            16u32 => {
+                match try Store.api_delete_source(id) {
+                    .Ok(_) => http.Response.empty(204),
+                    .Err(e) => err_response(e),
+                }
+            },
+            17u32 => {
+                match try Store.api_content(id) {
+                    .Ok(v) => http.Response.text(200, v).with_content_type("application/json"),
+                    .Err(e) => err_response(e),
+                }
+            },
+            18u32 => {
+                match try Store.api_trigger_run(id) {
+                    .Ok(_) => http.Response.empty(202),
+                    .Err(e) => err_response(e),
+                }
+            },
+            19u32 => {
+                match try Store.api_update_settings(body) {
+                    .Ok(v) => http.Response.text(200, v).with_content_type("application/json"),
+                    .Err(e) => err_response(e),
+                }
+            },
+            20u32 => {
+                match try Store.api_rotate_token() {
+                    .Ok(v) => http.Response.text(200, v).with_content_type("application/json"),
+                    .Err(e) => err_response(e),
+                }
+            },
+            _ => http.Response.text(404, "not found\n"),
+        }
+    }
+}

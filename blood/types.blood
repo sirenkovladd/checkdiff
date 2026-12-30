@@ -1,0 +1,206 @@
+namespace checkdiff
+
+/// Errors surfaced by the store/API layer. HTTP status mapping lives in api.blood.
+pub enum Err {
+    BadRequest { text: str },
+    NotFound { text: str },
+    Server { text: str },
+}
+
+pub fn err_text(e: Err) -> str {
+    match e {
+        Err.BadRequest { text } => text.clone(),
+        Err.NotFound { text } => text.clone(),
+        Err.Server { text } => text.clone(),
+    }
+}
+
+pub struct Source {
+    id: str,
+    name: str,
+    type: str,
+    url: str,
+    owner: str,
+    repo: str,
+    ref: str,
+    path: str,
+    selector: str,
+    prompt: str,
+    llm_model: str,
+    items_path: str,
+    id_field: str,
+    title_field: str,
+    link_field: str,
+    link: str,
+    league_id: i64,
+    team_id: i64,
+    client_id: i64,
+    tracking_no: str,
+    server_name: str,
+    topic: str,
+    check_interval: str,
+    cookies: str,
+    referer: str,
+    ignore_removals: bool,
+    hide_source: bool,
+    forget_after: str,
+    enabled: bool,
+}
+
+pub fn new_source() -> Source {
+    Source {
+        id: "", name: "", type: "", url: "",
+        owner: "", repo: "", ref: "", path: "",
+        selector: "", prompt: "", llm_model: "",
+        items_path: "", id_field: "", title_field: "", link_field: "", link: "",
+        league_id: 0, team_id: 0, client_id: 0,
+        tracking_no: "", server_name: "", topic: "", check_interval: "",
+        cookies: "", referer: "",
+        ignore_removals: false, hide_source: false, forget_after: "",
+        enabled: true,
+    }
+}
+
+pub fn clone_source(s: Source) -> Source {
+    Source {
+        id: s.id.clone(), name: s.name.clone(), type: s.type.clone(), url: s.url.clone(),
+        owner: s.owner.clone(), repo: s.repo.clone(), ref: s.ref.clone(), path: s.path.clone(),
+        selector: s.selector.clone(), prompt: s.prompt.clone(), llm_model: s.llm_model.clone(),
+        items_path: s.items_path.clone(), id_field: s.id_field.clone(),
+        title_field: s.title_field.clone(), link_field: s.link_field.clone(), link: s.link.clone(),
+        league_id: s.league_id, team_id: s.team_id, client_id: s.client_id,
+        tracking_no: s.tracking_no.clone(), server_name: s.server_name.clone(),
+        topic: s.topic.clone(), check_interval: s.check_interval.clone(),
+        cookies: s.cookies.clone(), referer: s.referer.clone(),
+        ignore_removals: s.ignore_removals, hide_source: s.hide_source,
+        forget_after: s.forget_after.clone(), enabled: s.enabled,
+    }
+}
+
+pub struct Config {
+    ntfy_server: str,
+    ntfy_topic: str,
+    check_interval: str,
+    web_listen: str,
+    web_token: str,
+    llm_provider: str,
+    llm_server: str,
+    llm_model: str,
+    llm_api_key_env: str,
+    llm_api_key_file: str,
+    llm_api_key_path: str,
+    llm_max_tokens: i64,
+    sources: Vec<Source>,
+}
+
+pub struct SourceState {
+    items: Map<str, bool>,
+    seen_at: Map<str, str>,
+    items_hash: str,
+    items_count: u64,
+    last_run: str,
+    next_run: str,
+    last_error: str,
+    last_added: u64,
+    last_removed: u64,
+}
+
+pub fn new_source_state() -> SourceState {
+    SourceState {
+        items: Map.new<str, bool>(),
+        seen_at: Map.new<str, str>(),
+        items_hash: "",
+        items_count: 0,
+        last_run: "",
+        next_run: "",
+        last_error: "",
+        last_added: 0,
+        last_removed: 0,
+    }
+}
+
+pub struct State {
+    version: u64,
+    last_run: str,
+    sources: Map<str, SourceState>,
+}
+
+pub fn new_state() -> State {
+    State { version: 2, last_run: "", sources: Map.new<str, SourceState>() }
+}
+
+pub struct Data {
+    config_path: str,
+    state_path: str,
+    config: Config,
+    state: State,
+    verbose: bool,
+    pending: Map<str, bool>,
+}
+
+pub struct Item {
+    id: str,
+    title: str,
+    body: str,
+    link: str,
+}
+
+pub struct Notification {
+    title: str,
+    body: str,
+    priority: str,
+    tags: str,
+    click: str,
+}
+
+pub fn new_notification() -> Notification {
+    Notification { title: "", body: "", priority: "", tags: "", click: "" }
+}
+
+pub fn source_is_enabled(s: Source) -> bool {
+    s.enabled
+}
+
+pub fn source_resolved_interval(s: Source, global_default: str) -> str {
+    let v = s.check_interval.trim()
+    if v.len() > 0u64 { v.clone() } else { global_default.clone() }
+}
+
+pub fn source_resolved_topic(s: Source, global_default: str) -> str {
+    let v = s.topic.trim()
+    if v.len() > 0u64 { v.clone() } else { global_default.clone() }
+}
+
+pub fn find_source_index(sources: Vec<Source>, id: str) -> Option<u64> {
+    let i: u64 = 0
+    for s in sources {
+        if s.id == id { return Option.Some(i) }
+        i += 1
+    }
+    Option.None
+}
+
+pub fn supported_types() -> Vec<str> {
+    [
+        "amazon", "costco", "github_file", "github_trending", "html",
+        "json", "json_value", "nfvl", "page_llm", "parcel", "track17",
+    ].to_vec()
+}
+
+pub fn is_supported_type(t: str) -> bool {
+    for x in supported_types() {
+        if x == t { return true }
+    }
+    false
+}
+
+pub struct ContentData {
+    typ: str,
+    single: bool,
+    value: str,
+    items: Vec<str>,
+}
+
+pub fn new_content_data() -> ContentData {
+    ContentData { typ: "", single: false, value: "", items: [] }
+}

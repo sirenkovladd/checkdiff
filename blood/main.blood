@@ -1,0 +1,162 @@
+namespace checkdiff
+
+fn load_config_file(path: str) -> Config needs { std.sys.Fs } fails { Err } {
+    let bytes = match try std.sys.Fs.read(path) {
+        .Ok(b) => b,
+        .Err(_) => fail Err.Server { text: "read config ${path}: failed" },
+    }
+    let text = std.text.from_utf8_lossy(bytes)
+    parse_config(text)?
+}
+
+fn load_state_file(path: str) -> State needs { std.sys.Fs } {
+    let bytes = match try std.sys.Fs.read(path) {
+        .Ok(b) => b,
+        .Err(_) => return new_state(),
+    }
+    let text = std.text.from_utf8_lossy(bytes)
+    match try parse_state(text) {
+        .Ok(s) => s,
+        .Err(_) => new_state(),
+    }
+}
+
+fn parse_port(s: str) -> u16 {
+    let t = s.trim()
+    if t.len() == 0u64 { return 8080u16 }
+    let bs: [u8] = t
+    let v: u64 = 0
+    for i in 0..bs.len() {
+        if bs[i] < '0' || bs[i] > '9' { return 8080u16 }
+        v = v * 10u64 + (bs[i] - '0').to_u64()
+    }
+    if v > 65535u64 { return 8080u16 }
+    v.to_u16()
+}
+
+fn parse_ipv4(s: str) -> u32 {
+    if s == "" || s == "0.0.0.0" || s == "*" { return http.ANY_ADDR }
+    if s == "127.0.0.1" || s == "localhost" { return http.LOOPBACK }
+    let parts = s.split(".")
+    if parts.len() != 4u64 { return http.LOOPBACK }
+    let res: u32 = 0
+    for i in 0..4u64 {
+        let p = (parts.get(i) ?? "").trim()
+        let bs: [u8] = p
+        let v: u64 = 0
+        for j in 0..bs.len() {
+            if bs[j] < '0' || bs[j] > '9' { return http.LOOPBACK }
+            v = v * 10u64 + (bs[j] - '0').to_u64()
+        }
+        if v > 255u64 { return http.LOOPBACK }
+        res = (res << 8u8) | v.to_u32()
+    }
+    res
+}
+
+fn parse_listen(s: str) -> (u32, u16) {
+    let idx = 0
+    let bs: [u8] = s
+    let colon: i64 = -1
+    while idx < bs.len() {
+        if bs[idx] == ':' { colon = idx.to_i64(); break }
+        idx += 1
+    }
+    if colon < 0 {
+        return (http.LOOPBACK, parse_port(s))
+    }
+    let c = colon.to_u64()
+    let host = s[0u64..c]
+    let port = s[c + 1u64..]
+    (parse_ipv4(host), parse_port(port))
+}
+
+fn default_config_path() -> str needs { std.sys.Env } {
+    match std.sys.Env.var_non_empty("HOME") {
+        .Some(home) => "${home}/.config/checkdiff/config.toml",
+        .None => "config.toml",
+    }
+}
+
+fn default_state_path() -> str needs { std.sys.Env } {
+    match std.sys.Env.var_non_empty("HOME") {
+        .Some(home) => "${home}/.local/share/checkdiff/state.json",
+        .None => "state.json",
+    }
+}
+
+struct Cli {
+    config_path: str,
+    state_path: str,
+    verbose: bool,
+}
+
+fn parse_cli(args: Vec<str>) -> Cli needs { std.sys.Env } {
+    let cfg = default_config_path()
+    let st = default_state_path()
+    let verbose = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args.get(i) ?? ""
+        if (a == "-config" || a == "--config") && i + 1u64 < args.len() {
+            cfg = (args.get(i + 1u64) ?? "").clone()
+            i += 2u64
+        } else if (a == "-state" || a == "--state") && i + 1u64 < args.len() {
+            st = (args.get(i + 1u64) ?? "").clone()
+            i += 2u64
+        } else if a == "-v" || a == "--verbose" {
+            verbose = true
+            i += 1u64
+        } else {
+            i += 1u64
+        }
+    }
+    Cli { config_path: cfg, state_path: st, verbose: verbose }
+}
+
+pub fn main() fails { std.sys.IoError, http.RouteConflict } {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        http.DnsLookup,
+        tls.Unaudited,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true })
+    } {
+        let cli = parse_cli(std.os.args())
+        let cfg = match try load_config_file(cli.config_path.clone()) {
+            .Ok(c) => c,
+            .Err(e) => {
+                std.sys.Stdio.eprintln("checkdiff: ${err_text(e)}")
+                return
+            },
+        }
+        let st = load_state_file(cli.state_path.clone())
+        let listen_display = cfg.web_listen.clone()
+        let (addr, port) = parse_listen(cfg.web_listen)
+        let data = Data {
+            config_path: cli.config_path,
+            state_path: cli.state_path,
+            config: cfg,
+            state: st,
+            verbose: cli.verbose,
+            pending: Map.new<str, bool>(),
+        }
+        let shared: std.sync.Shared<std.sync.Mutex<Data>> = std.sync.Shared.new_mutex(data)
+        provide { Store.Handle(move shared), Api } {
+            let listener = http.listen_on(addr, port)?
+            defer { std.sys.Net.close(move listener) ?? () }
+            let signals = std.sys.Signals.open([.Int, .Term])?
+            defer signals.close() ?? ()
+            std.sys.Stdio.eprintln("checkdiff-blood listening on ${listen_display}")
+            http.serve_on_signals(
+                listener,
+                signals,
+                http.ServeOptions { tick_ms: Option.Some(250u64) },
+                |_ms: u64| -> http.TickAction {
+                    Store.tick()
+                    http.TickAction.Continue
+                },
+            )?
+        }
+    }
+}

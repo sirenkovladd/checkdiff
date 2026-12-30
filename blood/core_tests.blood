@@ -1,0 +1,90 @@
+namespace checkdiff
+
+test "config round trips through TOML" {
+    let text = """
+[ntfy]
+server = "https://ntfy.sh"
+topic = "t"
+
+[web]
+listen = "127.0.0.1:8765"
+token = "abc"
+
+[check]
+check_interval = "1h"
+
+[[sources]]
+id = "s1"
+name = "Source 1"
+type = "json"
+url = "https://example.com/data.json"
+items_path = "data"
+id_field = "id"
+title_field = "name"
+enabled = true
+check_interval = "30m"
+"""
+    let c = parse_config(text)?
+    assert c.sources.len() == 1
+    assert c.sources[0].id == "s1"
+    assert c.ntfy_topic == "t"
+    assert c.sources[0].items_path == "data"
+    let out = write_config_toml(c)
+    let c2 = parse_config(out)?
+    assert c2.sources.len() == 1
+    assert c2.sources[0].id == "s1"
+    assert c2.web_token == "abc"
+}
+
+test "json path resolution handles objects and arrays" {
+    let root = std.json.Value.parse(r#"{"data":[{"id":"a","n":1},{"id":"b","n":2}]}"#)?
+    let arr = resolve_json_path(root, "data") ?? std.json.Value.Null
+    assert arr is .List { .. }
+    let root2 = std.json.Value.parse(r#"{"data":[{"id":"a"},{"id":"b"}]}"#)?
+    let second = resolve_json_path(root2, "data[1].id") ?? std.json.Value.Null
+    assert scalar_string(second) == "b"
+}
+
+test "html selector extracts normalized text" {
+    let html = "<html><body><h3> One  item </h3><h3>Two\n item</h3><ul><li class=\"attachedfile\">A</li><li>B</li><li class=\"attachedfile\">C</li></ul></body></html>"
+    let hs = extract_matching_texts(html, "h3")?
+    assert hs.len() == 2
+    assert hs[0] == "One item"
+    assert hs[1] == "Two item"
+    let lis = extract_matching_texts(html, "li.attachedfile")?
+    assert lis.len() == 2
+    assert lis[0] == "A" && lis[1] == "C"
+}
+
+test "state serializes and restores" {
+    let st = new_state()
+    let items: Vec<Item> = [Item { id: "a", title: "A", body: "", link: "" }, Item { id: "b", title: "B", body: "", link: "" }]
+    remember(mut st, "src", items, "2026-01-02T03:04:05Z", "2026-01-02T04:04:05Z", 2, 0, "")
+    let text = state_json_pretty(st)
+    let st2 = parse_state(text)?
+    assert st2.sources.len() == 1
+    assert st2.sources.contains("src")
+    let ss = st2.sources.get("src")?
+    assert ss.items_count == 2 && ss.items.contains("a") && ss.items.contains("b")
+    assert ss.last_added == 2
+}
+
+test "schedules parse durations and cron" {
+    let ns = parse_duration_ns("1h30m") ?? 0
+    assert ns == 5_400_000_000_000
+    let next = next_run_after("15m", 1_700_000_000_000_000_000)?
+    assert next.ends_with("Z")
+    let cron = next_run_after("0 9 * * *", 1_700_000_000_000_000_000)?
+    assert cron.ends_with("Z")
+    assert validate_interval("5s") is .Some(_)
+    assert validate_interval("15m") is .None
+}
+
+test "settings update applies partial blocks" {
+    let c = default_config()
+    c.ntfy_topic = "old"
+    apply_settings_body(mut c, "{\"ntfy\":{\"topic\":\"new\"},\"check\":{\"interval\":\"30m\"},\"llm\":{\"model\":\"m1\"}}")?
+    assert c.ntfy_topic == "new"
+    assert c.check_interval == "30m"
+    assert c.llm_model == "m1"
+}

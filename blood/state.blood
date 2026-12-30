@@ -1,0 +1,267 @@
+namespace checkdiff
+
+pub fn parse_source_state(node: std.json.DocNode) -> SourceState {
+    let ss = new_source_state()
+    if node.get("items_seen") is .Some(v) {
+        let fields = v.fields()
+        while fields.next(v) is .Some(f) {
+            ss.items.insert(f.key_str().clone(), f.value.as_bool() ?? false)
+        }
+    }
+    if node.get("seen_at") is .Some(v) {
+        let fields = v.fields()
+        while fields.next(v) is .Some(f) {
+            ss.seen_at.insert(f.key_str().clone(), f.value.as_str() ?? "")
+        }
+    }
+    ss.items_hash = node_str(node, "items_hash")
+    ss.items_count = node_u64(node, "items_count")
+    ss.last_run = node_str(node, "last_run")
+    ss.next_run = node_str(node, "next_run")
+    ss.last_error = node_str(node, "last_error")
+    ss.last_added = node_u64(node, "last_added")
+    ss.last_removed = node_u64(node, "last_removed")
+    ss
+}
+
+pub fn parse_state(text: str) -> State fails { Err } {
+    let doc = match try std.json.Doc.parse(text) {
+        .Ok(d) => d,
+        .Err(_) => fail Err.Server { text: "state: invalid JSON" },
+    }
+    let st = new_state()
+    let root = doc.root()
+    if root.get("version") is .Some(v) {
+        let version = v.as_u64() ?? 2u64
+        if version > 0u64 { st.version = version }
+    }
+    st.last_run = node_str(root, "last_run")
+    if root.get("sources") is .Some(srcs) {
+        let fields = srcs.fields()
+        while fields.next(srcs) is .Some(f) {
+            let id = f.key_str().clone()
+            let ss = parse_source_state(f.value)
+            st.sources.insert(id, ss)
+        }
+    }
+    st
+}
+
+pub fn fingerprint_ids(mut ids: Vec<str>) -> str {
+    ids.sort()
+    let h = std.crypto.Sha256.new()
+    for id in ids {
+        h.update(id)
+        h.update("\n")
+    }
+    let digest = h.finish()
+    let out = std.text.with_capacity(80u64)
+    out.push("sha256:")
+    out.push(std.enc.hex_str(digest))
+    out
+}
+
+pub fn fingerprint_items(items: Vec<Item>) -> str {
+    let ids: Vec<str> = []
+    for it in items {
+        ids.push(it.id.clone())
+    }
+    fingerprint_ids(mut ids)
+}
+
+pub fn remember(mut st: State, source_id: str, items: Vec<Item>, now: str, next_run: str, added: u64, removed: u64, last_error: str) {
+    let ss = new_source_state()
+    for it in items {
+        ss.items.insert(it.id.clone(), true)
+    }
+    ss.items_count = items.len()
+    ss.items_hash = fingerprint_items(items)
+    ss.last_run = now.clone()
+    ss.next_run = next_run.clone()
+    ss.last_error = last_error.clone()
+    ss.last_added = added
+    ss.last_removed = removed
+    st.sources.insert(source_id.clone(), move ss)
+}
+
+pub fn record_error(mut st: State, source_id: str, now: str, next_run: str, message: str) {
+    if st.sources.get_view(source_id) is .Some(existing) {
+        let ss = new_source_state()
+        for k in existing.items.keys_view() {
+            let v = existing.items.get(k) ?? false
+            ss.items.insert(k.clone(), v)
+        }
+        for k in existing.seen_at.keys_view() {
+            let v = existing.seen_at.get(k) ?? ""
+            ss.seen_at.insert(k.clone(), v)
+        }
+        ss.items_hash = existing.items_hash.clone()
+        ss.items_count = existing.items_count
+        ss.last_run = now.clone()
+        ss.next_run = next_run.clone()
+        ss.last_error = message.clone()
+        ss.last_added = 0
+        ss.last_removed = 0
+        st.sources.insert(source_id.clone(), move ss)
+    } else {
+        let ss = new_source_state()
+        ss.last_run = now.clone()
+        ss.next_run = next_run.clone()
+        ss.last_error = message.clone()
+        st.sources.insert(source_id.clone(), move ss)
+    }
+}
+
+pub fn push_source_state_json(mut out: std.bytes.Bytes, ss: SourceState) {
+    out.push_byte('{')
+    out.push_str("\"items_seen\":{")
+    let first = true
+    for k in ss.items.keys_view() {
+        if !first { out.push_byte(',') }
+        first = false
+        push_json_string(mut out, k)
+        out.push_byte(':')
+        out.push_str("true")
+    }
+    out.push_str("}")
+    if ss.seen_at.len() > 0u64 {
+        out.push_str(",\"seen_at\":{")
+        let sf = true
+        for k in ss.seen_at.keys_view() {
+            if !sf { out.push_byte(',') }
+            sf = false
+            push_json_string(mut out, k)
+            out.push_byte(':')
+            push_json_string(mut out, ss.seen_at.get(k) ?? "")
+        }
+        out.push_str("}")
+    }
+    if ss.items_hash.len() > 0u64 {
+        out.push_str(",\"items_hash\":")
+        push_json_string(mut out, ss.items_hash)
+    }
+    if ss.items_count > 0u64 {
+        out.push_str(",\"items_count\":")
+        out.push_u64(ss.items_count)
+    }
+    if ss.last_run.len() > 0u64 {
+        out.push_str(",\"last_run\":")
+        push_json_string(mut out, ss.last_run)
+    }
+    if ss.next_run.len() > 0u64 {
+        out.push_str(",\"next_run\":")
+        push_json_string(mut out, ss.next_run)
+    }
+    if ss.last_error.len() > 0u64 {
+        out.push_str(",\"last_error\":")
+        push_json_string(mut out, ss.last_error)
+    }
+    if ss.last_added > 0u64 {
+        out.push_str(",\"last_added\":")
+        out.push_u64(ss.last_added)
+    }
+    if ss.last_removed > 0u64 {
+        out.push_str(",\"last_removed\":")
+        out.push_u64(ss.last_removed)
+    }
+    out.push_byte('}')
+}
+
+pub fn push_state_json(mut out: std.bytes.Bytes, st: State) {
+    out.push_str("{\"version\":")
+    out.push_u64(st.version)
+    out.push_str(",\"last_run\":")
+    push_json_string(mut out, st.last_run)
+    out.push_str(",\"sources\":{")
+    let first = true
+    for id in st.sources.keys_view() {
+        if !first { out.push_byte(',') }
+        first = false
+        push_json_string(mut out, id)
+        out.push_byte(':')
+        let ss = st.sources.get(id) ?? new_source_state()
+        push_source_state_json(mut out, ss)
+    }
+    out.push_str("}}")
+}
+
+pub fn state_json(st: State) -> str {
+    let out = std.bytes.Bytes.new()
+    push_state_json(mut out, st)
+    out.to_str() ?? "{}"
+}
+
+pub fn state_json_pretty(st: State) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\n  \"version\": ")
+    out.push_u64(st.version)
+    out.push_str(",\n  \"last_run\": ")
+    push_json_string(mut out, st.last_run)
+    out.push_str(",\n  \"sources\": {")
+    let first = true
+    for id in st.sources.keys_view() {
+        if !first { out.push_byte(',') }
+        first = false
+        out.push_str("\n    ")
+        push_json_string(mut out, id)
+        out.push_str(": ")
+        let ss = st.sources.get(id) ?? new_source_state()
+        out.push_str("{\n      \"items_seen\": {")
+        let ifirst = true
+        for k in ss.items.keys_view() {
+            if !ifirst { out.push_byte(',') }
+            ifirst = false
+            out.push_str("\n        ")
+            push_json_string(mut out, k)
+            out.push_str(": true")
+        }
+        if !ifirst { out.push_str("\n      ") }
+        out.push_str("}")
+        if ss.seen_at.len() > 0u64 {
+            out.push_str(",\n      \"seen_at\": {")
+            let sfirst = true
+            for k in ss.seen_at.keys_view() {
+                if !sfirst { out.push_byte(',') }
+                sfirst = false
+                out.push_str("\n        ")
+                push_json_string(mut out, k)
+                out.push_str(": ")
+                push_json_string(mut out, ss.seen_at.get(k) ?? "")
+            }
+            if !sfirst { out.push_str("\n      ") }
+            out.push_str("}")
+        }
+        if ss.items_hash.len() > 0u64 {
+            out.push_str(",\n      \"items_hash\": ")
+            push_json_string(mut out, ss.items_hash)
+        }
+        if ss.items_count > 0u64 {
+            out.push_str(",\n      \"items_count\": ")
+            out.push_u64(ss.items_count)
+        }
+        if ss.last_run.len() > 0u64 {
+            out.push_str(",\n      \"last_run\": ")
+            push_json_string(mut out, ss.last_run)
+        }
+        if ss.next_run.len() > 0u64 {
+            out.push_str(",\n      \"next_run\": ")
+            push_json_string(mut out, ss.next_run)
+        }
+        if ss.last_error.len() > 0u64 {
+            out.push_str(",\n      \"last_error\": ")
+            push_json_string(mut out, ss.last_error)
+        }
+        if ss.last_added > 0u64 {
+            out.push_str(",\n      \"last_added\": ")
+            out.push_u64(ss.last_added)
+        }
+        if ss.last_removed > 0u64 {
+            out.push_str(",\n      \"last_removed\": ")
+            out.push_u64(ss.last_removed)
+        }
+        out.push_str("\n    }")
+    }
+    if !first { out.push_str("\n  ") }
+    out.push_str("}\n}\n")
+    out.to_str() ?? "{}\n"
+}

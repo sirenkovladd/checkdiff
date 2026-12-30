@@ -1,0 +1,12 @@
+namespace checkdiff
+
+pub fn publish_notification(server: str, topic: str, n: Notification) needs { http.Client } fails { Err } {
+    let base = if server.ends_with("/") { server[0u64..server.len() - 1u64].clone() } else { server.clone() }
+    let url = "${base}/${topic}"
+    let headers: Vec<(str, str)> = []
+    if n.title.len() > 0u64 { headers.push(("Title", n.title.clone())) }
+    if n.priority.len() > 0u64 { headers.push(("Priority", n.priority.clone())) }
+    if n.tags.len() > 0u64 { headers.push(("Tags", n.tags.clone())) }
+    if n.click.len() > 0u64 { headers.push(("Click", n.click.clone())) }
+    let _ = http_post(url, "text/plain; charset=utf-8", n.body, headers)?
+}

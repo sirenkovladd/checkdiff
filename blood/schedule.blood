@@ -1,0 +1,144 @@
+namespace checkdiff
+
+pub fn is_cron_expr(s: str) -> bool {
+    s.contains(" ") || s.contains("\t")
+}
+
+pub fn parse_duration_ns(s: str) -> Option<i64> {
+    let t = s.trim()
+    if t == "" { return Option.None }
+    let bs: [u8] = t
+    let total: i64 = 0
+    let i: u64 = 0
+    let any = false
+    while i < bs.len() {
+        if bs[i] < '0' || bs[i] > '9' { return Option.None }
+        let val: i64 = 0
+        while i < bs.len() && bs[i] >= '0' && bs[i] <= '9' {
+            val = val * 10 + (bs[i] - '0').to_i64()
+            i += 1
+        }
+        if i >= bs.len() { return Option.None }
+        let unit_start = i
+        while i < bs.len() && (bs[i] < '0' || bs[i] > '9') { i += 1 }
+        let unit = t[unit_start..i]
+        let mult: i64 = if unit == "ns" { 1 }
+            else if unit == "us" { 1000 }
+            else if unit == "ms" { 1_000_000 }
+            else if unit == "s" { 1_000_000_000 }
+            else if unit == "m" { 60_000_000_000 }
+            else if unit == "h" { 3_600_000_000_000 }
+            else if unit == "d" { 86_400_000_000_000 }
+            else { return Option.None }
+        total += val * mult
+        any = true
+    }
+    if !any { Option.None } else { Option.Some(total) }
+}
+
+pub fn validate_interval(s: str) -> Option<str> {
+    let t = s.trim()
+    if t == "" { return Option.Some("interval is empty") }
+    if is_cron_expr(t) {
+        let parsed = try schedule.CronSchedule.parse(t)
+        match parsed {
+            .Ok(_) => Option.None,
+            .Err(_) => Option.Some("parse cron \"${t}\" failed"),
+        }
+    } else {
+        match parse_duration_ns(t) {
+            .Some(ns) => {
+                if ns < 15_000_000_000 { Option.Some("interval must be >= 15s") }
+                else { Option.None }
+            }
+            .None => Option.Some("parse duration \"${t}\" failed"),
+        }
+    }
+}
+
+fn pad2(mut out: str, v: u64) {
+    if v < 10u64 { out.push("0") }
+    std.text.push_u64(mut out, v)
+}
+
+pub fn format_epoch_ns(ns: i64) -> str {
+    let secs = ns / 1_000_000_000
+    let rem_ns = ns % 1_000_000_000
+    if rem_ns < 0 {
+        rem_ns += 1_000_000_000
+        secs -= 1
+    }
+    let days = secs / 86400
+    let sod = secs % 86400
+    if sod < 0 {
+        sod += 86400
+        days -= 1
+    }
+    // Howard Hinnant civil_from_days
+    let z = days + 719468
+    let era = if z >= 0 { z / 146097 } else { (z - 146096) / 146097 }
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = mp + (if mp < 10 { 3 } else { -9 })
+    if m <= 0 {
+        m += 12
+        y -= 1
+    }
+    let _ = d
+    let _ = m
+    let hh = sod / 3600
+    let mm = (sod % 3600) / 60
+    let ss = sod % 60
+    let out = std.text.with_capacity(24u64)
+    std.text.push_u64(mut out, y.to_u64())
+    out.push("-")
+    pad2(mut out, m.to_u64())
+    out.push("-")
+    pad2(mut out, d.to_u64())
+    out.push("T")
+    pad2(mut out, hh.to_u64())
+    out.push(":")
+    pad2(mut out, mm.to_u64())
+    out.push(":")
+    pad2(mut out, ss.to_u64())
+    out.push("Z")
+    out
+}
+
+pub fn next_run_after(schedule_str: str, now_ns: i64) -> str fails { Err } {
+    let t = schedule_str.trim()
+    if t == "" { fail Err.BadRequest { text: "interval is empty" } }
+    if is_cron_expr(t) {
+        let sched = match try schedule.CronSchedule.parse(t) {
+            .Ok(s) => s,
+            .Err(_) => fail Err.BadRequest { text: "parse cron \"${t}\" failed" },
+        }
+        match sched.next_after_utc(now_ns) {
+            .Some(next_ns) => format_epoch_ns(next_ns),
+            .None => fail Err.BadRequest { text: "cron \"${t}\" has no next run" },
+        }
+    } else {
+        match parse_duration_ns(t) {
+            .Some(dur) => {
+                if dur < 15_000_000_000 { fail Err.BadRequest { text: "interval must be >= 15s" } }
+                format_epoch_ns(now_ns + dur)
+            }
+            .None => fail Err.BadRequest { text: "parse duration \"${t}\" failed" },
+        }
+    }
+}
+
+pub fn timestamp_rfc3339(ts: std.time.Timestamp) -> str {
+    std.time.format_rfc3339(ts)
+}
+
+pub fn parse_timestamp(s: str) -> Option<std.time.Timestamp> {
+    match try std.time.parse_rfc3339(s) {
+        .Ok(t) => Option.Some(t),
+        .Err(_) => Option.None,
+    }
+}

@@ -1,0 +1,82 @@
+namespace checkdiff
+
+pub fn push_json_string(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte('"')
+    let bs: [u8] = s
+    for i in 0..bs.len() {
+        let b = bs[i]
+        if b == '"' { out.push_str("\\\"") }
+        else if b == '\\' { out.push_str("\\\\") }
+        else if b == '\n' { out.push_str("\\n") }
+        else if b == '\r' { out.push_str("\\r") }
+        else if b == '\t' { out.push_str("\\t") }
+        else if b < 0x20u8 {
+            out.push_str("\\u00")
+            out.push_byte(std.enc.hex_digit_upper(((b >> 4u8) & 0x0fu8).to_u64()))
+            out.push_byte(std.enc.hex_digit_upper((b & 0x0fu8).to_u64()))
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte('"')
+}
+
+pub fn json_quote(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    push_json_string(mut out, s)
+    out.to_str() ?? ""
+}
+
+pub fn push_json_key(mut out: std.bytes.Bytes, key: str, first: bool) {
+    if !first { out.push_byte(',') }
+    push_json_string(mut out, key)
+    out.push_byte(':')
+}
+
+pub fn push_json_key_str(mut out: std.bytes.Bytes, key: str, val: str, first: bool) {
+    push_json_key(mut out, key, first)
+    push_json_string(mut out, val)
+}
+
+pub fn push_json_key_bool(mut out: std.bytes.Bytes, key: str, val: bool, first: bool) {
+    push_json_key(mut out, key, first)
+    out.push_str(if val { "true" } else { "false" })
+}
+
+pub fn push_json_key_u64(mut out: std.bytes.Bytes, key: str, val: u64, first: bool) {
+    push_json_key(mut out, key, first)
+    out.push_u64(val)
+}
+
+pub fn push_json_key_i64(mut out: std.bytes.Bytes, key: str, val: i64, first: bool) {
+    push_json_key(mut out, key, first)
+    out.push_i64(val)
+}
+
+pub fn node_str(node: std.json.DocNode, key: str) -> str {
+    if node.get(key) is .Some(v) {
+        if v.as_str() is .Some(s) { return s.clone() }
+    }
+    ""
+}
+
+pub fn node_u64(node: std.json.DocNode, key: str) -> u64 {
+    if node.get(key) is .Some(v) {
+        return v.as_u64() ?? 0u64
+    }
+    0u64
+}
+
+pub fn node_i64(node: std.json.DocNode, key: str) -> i64 {
+    if node.get(key) is .Some(v) {
+        return v.as_i64() ?? 0
+    }
+    0
+}
+
+pub fn node_bool(node: std.json.DocNode, key: str) -> Option<bool> {
+    if node.get(key) is .Some(v) {
+        if v.as_bool() is .Some(b) { return Option.Some(b) }
+    }
+    Option.None
+}

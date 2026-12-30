@@ -1,0 +1,135 @@
+namespace checkdiff
+
+fn jget_str(v: std.json.Value, key: str) -> str {
+    match v.get_view(key) {
+        .Some(x) => x.as_str() ?? "",
+        .None => "",
+    }
+}
+
+fn jget_bool(v: std.json.Value, key: str, fallback: bool) -> bool {
+    match v.get_view(key) {
+        .Some(x) => x.as_bool() ?? fallback,
+        .None => fallback,
+    }
+}
+
+fn jget_i64(v: std.json.Value, key: str, fallback: i64) -> i64 {
+    match v.get_view(key) {
+        .Some(x) => {
+            if x.as_i64() is .Some(n) { return n }
+            if x.as_u64() is .Some(n) { return n.to_i64() }
+            fallback
+        },
+        .None => fallback,
+    }
+}
+
+fn jhas(v: std.json.Value, key: str) -> bool {
+    match v.get_view(key) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+pub fn parse_source_body(body: str) -> Source fails { Err } {
+    let v = match try std.json.Value.parse(body) {
+        .Ok(v) => v,
+        .Err(_) => fail Err.BadRequest { text: "decode: invalid JSON body" },
+    }
+    if !v.is_object() { fail Err.BadRequest { text: "decode: source must be a JSON object" } }
+    let s = new_source()
+    s.id = jget_str(v, "id")
+    s.name = jget_str(v, "name")
+    s.type = jget_str(v, "type")
+    s.url = jget_str(v, "url")
+    s.owner = jget_str(v, "owner")
+    s.repo = jget_str(v, "repo")
+    s.ref = jget_str(v, "ref")
+    s.path = jget_str(v, "path")
+    s.selector = jget_str(v, "selector")
+    s.prompt = jget_str(v, "prompt")
+    s.llm_model = jget_str(v, "llm_model")
+    s.items_path = jget_str(v, "items_path")
+    s.id_field = jget_str(v, "id_field")
+    s.title_field = jget_str(v, "title_field")
+    s.link_field = jget_str(v, "link_field")
+    s.link = jget_str(v, "link")
+    s.league_id = jget_i64(v, "league_id", 0)
+    s.team_id = jget_i64(v, "team_id", 0)
+    s.client_id = jget_i64(v, "client_id", 0)
+    s.tracking_no = jget_str(v, "tracking_no")
+    s.server_name = jget_str(v, "server_name")
+    s.topic = jget_str(v, "topic")
+    s.check_interval = jget_str(v, "check_interval")
+    s.cookies = jget_str(v, "cookies")
+    s.referer = jget_str(v, "referer")
+    s.ignore_removals = jget_bool(v, "ignore_removals", false)
+    s.hide_source = jget_bool(v, "hide_source", false)
+    s.forget_after = jget_str(v, "forget_after")
+    s.enabled = jget_bool(v, "enabled", true)
+    apply_source_defaults(mut s)
+    validate_source(s)?
+    if s.check_interval.len() > 0u64 {
+        match validate_interval(s.check_interval) {
+            .Some(err) => fail Err.BadRequest { text: "validate: ${err}" },
+            .None => {},
+        }
+    }
+    s
+}
+
+pub fn apply_settings_body(mut c: Config, body: str) fails { Err } {
+    let v = match try std.json.Value.parse(body) {
+        .Ok(v) => v,
+        .Err(_) => fail Err.BadRequest { text: "decode: invalid JSON body" },
+    }
+    if !v.is_object() { fail Err.BadRequest { text: "decode: settings must be a JSON object" } }
+    let ntfy = v.get_view("ntfy")
+    if ntfy is .Some(n) {
+        let server = jget_str(n, "server")
+        if server.len() > 0u64 { c.ntfy_server = server }
+        let topic = jget_str(n, "topic")
+        if topic.len() > 0u64 { c.ntfy_topic = topic }
+    }
+    let check = v.get_view("check")
+    if check is .Some(ch) {
+        let iv = jget_str(ch, "interval")
+        if iv.len() > 0u64 {
+            match validate_interval(iv) {
+                .Some(err) => fail Err.BadRequest { text: "check.check_interval: ${err}" },
+                .None => { c.check_interval = iv },
+            }
+        }
+    }
+    let web = v.get_view("web")
+    if web is .Some(we) {
+        let listen = jget_str(we, "listen")
+        if listen.len() > 0u64 { c.web_listen = listen }
+        if jhas(we, "token") {
+            c.web_token = jget_str(we, "token")
+        }
+    }
+    let llm = v.get_view("llm")
+    if llm is .Some(lo) {
+        let provider = jget_str(lo, "provider")
+        if provider.len() > 0u64 {
+            if provider != "openai" && provider != "anthropic" && provider != "responses" {
+                fail Err.BadRequest { text: "llm.provider must be \"openai\", \"anthropic\", or \"responses\"" }
+            }
+            c.llm_provider = provider
+        }
+        let server = jget_str(lo, "server")
+        if server.len() > 0u64 { c.llm_server = server }
+        let model = jget_str(lo, "model")
+        if model.len() > 0u64 { c.llm_model = model }
+        let env = jget_str(lo, "api_key_env")
+        if env.len() > 0u64 { c.llm_api_key_env = env }
+        let file = jget_str(lo, "api_key_file")
+        if file.len() > 0u64 { c.llm_api_key_file = file }
+        let kp = jget_str(lo, "api_key_path")
+        if kp.len() > 0u64 { c.llm_api_key_path = kp }
+        let mt = jget_i64(lo, "max_tokens", 0)
+        if mt != 0 { c.llm_max_tokens = mt }
+    }
+}

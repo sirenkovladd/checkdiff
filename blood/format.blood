@@ -1,0 +1,241 @@
+namespace checkdiff
+
+fn item_line(it: Item) -> str {
+    if it.link.len() > 0u64 {
+        "[${it.title}](${it.link})"
+    } else {
+        it.title.clone()
+    }
+}
+
+fn format_list_diff(s: Source, added: Vec<Item>, removed: Vec<Item>, click: str) -> Notification {
+    let out = std.bytes.Bytes.new()
+    let na = added.len()
+    let nr = removed.len()
+    if na > 0u64 && nr > 0u64 {
+        out.push_str("${na} added, ${nr} removed for ${s.name}\n")
+    } else if na > 0u64 {
+        out.push_str("${na} added for ${s.name}\n")
+    } else {
+        out.push_str("${nr} removed for ${s.name}\n")
+    }
+    if !s.hide_source && s.url.len() > 0u64 {
+        out.push_str("Source: ${s.url}\n")
+    }
+    out.push_str("\n")
+    if na > 0u64 {
+        out.push_str("Added:\n")
+        let i: u64 = 0
+        for it in added {
+            if i >= 10u64 {
+                out.push_str("  … and ${na - i} more\n")
+                break
+            }
+            out.push_str("  • ${item_line(it)}\n")
+            i += 1
+            if out.len() > 3500u64 { out.push_str("  …(truncated)\n"); break }
+        }
+    }
+    if nr > 0u64 {
+        if na > 0u64 { out.push_str("\n") }
+        out.push_str("Removed:\n")
+        let i: u64 = 0
+        for it in removed {
+            if i >= 10u64 {
+                out.push_str("  … and ${nr - i} more\n")
+                break
+            }
+            out.push_str("  • ${item_line(it)}\n")
+            i += 1
+            if out.len() > 3500u64 { out.push_str("  …(truncated)\n"); break }
+        }
+    }
+    let priority = if na + nr > 5u64 { "high" } else { "default" }
+    Notification {
+        title: "🔔 ${s.name}: ${na} added, ${nr} removed",
+        body: out.to_str() ?? "",
+        priority: priority,
+        tags: "loudspeaker",
+        click: click.clone(),
+    }
+}
+
+fn format_value_change(s: Source, added: Vec<Item>, removed: Vec<Item>, click: str) -> Notification {
+    let old_val = if removed.len() > 0u64 { removed[0].title.clone() } else { "" }
+    let new_val = if added.len() > 0u64 { added[0].title.clone() } else { "" }
+    let out = std.bytes.Bytes.new()
+    out.push_str("Value at ${s.path} changed:\n\n")
+    if old_val.len() > 0u64 { out.push_str("From: ${old_val}\n") }
+    if new_val.len() > 0u64 { out.push_str("To:   ${new_val}\n") }
+    if !s.hide_source && s.url.len() > 0u64 { out.push_str("\nSource: ${s.url}\n") }
+    Notification {
+        title: "🔔 ${s.name}: changed",
+        body: out.to_str() ?? "",
+        priority: "default",
+        tags: "loudspeaker",
+        click: click.clone(),
+    }
+}
+
+fn format_page_llm(s: Source, added: Vec<Item>, removed: Vec<Item>, click: str) -> Notification {
+    let old_val = if removed.len() > 0u64 { truncate_side(removed[0].title, 1500u64) } else { "" }
+    let new_val = if added.len() > 0u64 { truncate_side(added[0].title, 1500u64) } else { "" }
+    let out = std.bytes.Bytes.new()
+    out.push_str("Content changed for ${s.name}\n\n")
+    if old_val.len() > 0u64 { out.push_str("From: ${old_val}\n") }
+    if new_val.len() > 0u64 { out.push_str("To:   ${new_val}\n") }
+    Notification {
+        title: "🔔 ${s.name}: update",
+        body: out.to_str() ?? "",
+        priority: "default",
+        tags: "loudspeaker",
+        click: click.clone(),
+    }
+}
+
+fn format_github_file(s: Source, added: Vec<Item>, click: str) -> Notification {
+    let out = std.bytes.Bytes.new()
+    out.push_str("File changed: ${s.name}\n")
+    if !s.hide_source && s.url.len() > 0u64 { out.push_str("Source: ${s.url}\n") }
+    out.push_str("\n")
+    let i: u64 = 0
+    for it in added {
+        if i >= 10u64 {
+            out.push_str("\n… and ${added.len() - i} more\n")
+            break
+        }
+        out.push_str("• ${it.title}\n")
+        if it.body.len() > 0u64 {
+            out.push_str("  ${truncate_bytes(it.body, 400u64)}\n")
+        }
+        i += 1
+        if out.len() > 3500u64 { out.push_str("\n…(body truncated)\n"); break }
+    }
+    Notification {
+        title: "🔔 ${s.name}: changed",
+        body: out.to_str() ?? "",
+        priority: "default",
+        tags: "loudspeaker",
+        click: click.clone(),
+    }
+}
+
+fn format_trending(s: Source, added: Vec<Item>, click: str) -> Notification {
+    let out = std.bytes.Bytes.new()
+    let count = added.len()
+    if count == 1u64 {
+        out.push_str("1 new repo on GitHub trending:\n")
+    } else {
+        out.push_str("${count} new repos on GitHub trending:\n")
+    }
+    let windows = ["daily", "weekly", "monthly"]
+    for w in windows {
+        let mut_first = true
+        for it in added {
+            if it.body != w { continue }
+            if mut_first {
+                out.push_str("\n${w}: \n")
+                mut_first = false
+            }
+            if it.link.len() > 0u64 {
+                out.push_str("- [${it.title}](${it.link})\n")
+            } else {
+                out.push_str("- ${it.title}\n")
+            }
+        }
+    }
+    let priority = if count >= 6u64 { "high" } else { "default" }
+    Notification {
+        title: "📈 ${s.name}: GitHub trending: ${count} new repos",
+        body: out.to_str() ?? "",
+        priority: priority,
+        tags: "github",
+        click: click.clone(),
+    }
+}
+
+
+fn format_amazon(s: Source, added: Vec<Item>, removed: Vec<Item>) -> Notification {
+    let old_val = if removed.len() > 0u64 { removed[0].title.clone() } else { "" }
+    let new_val = if added.len() > 0u64 { added[0].title.clone() } else { "" }
+    let out = std.bytes.Bytes.new()
+    out.push_str("Status changed for ${s.name}\n\n")
+    if old_val.len() > 0u64 { out.push_str("From: ${old_val}\n") }
+    if new_val.len() > 0u64 { out.push_str("To:   ${new_val}\n") }
+    if !s.hide_source && s.url.len() > 0u64 { out.push_str("\nSource: ${s.url}\n") }
+    Notification {
+        title: "📦 ${s.name}: ${new_val}",
+        body: out.to_str() ?? "",
+        priority: "default",
+        tags: "package",
+        click: s.url.clone(),
+    }
+}
+
+fn format_parcel(s: Source, added: Vec<Item>, removed: Vec<Item>) -> Notification {
+    let nums = parcel_numbers(s.tracking_no)
+    let label = std.text.join(nums, ", ")
+    let click = if s.link.trim().len() > 0u64 {
+        s.link.trim().clone()
+    } else if s.url.trim().len() > 0u64 {
+        s.url.trim().clone()
+    } else {
+        ""
+    }
+    let out = std.bytes.Bytes.new()
+    let headline = if added.len() > 0u64 {
+        if added[0].body.len() > 0u64 { added[0].body.clone() } else { added[0].title.clone() }
+    } else { "Tracked delivery" }
+    out.push_str("${label} — ${headline}\n")
+    if added.len() > 0u64 {
+        out.push_str("\nNew:\n")
+        for it in added { out.push_str("  • ${it.title}\n") }
+    }
+    if removed.len() > 0u64 {
+        out.push_str("\nNo longer reported:\n")
+        for it in removed { out.push_str("  • ${it.title}\n") }
+    }
+    if !s.hide_source && click.len() > 0u64 { out.push_str("\n${click}\n") }
+    let mut_title = "📦 ${label}"
+    if added.len() > 0u64 { mut_title = "📦 ${label}: ${truncate_bytes(headline, 80u64)}" }
+    let priority = if added.len() > 3u64 { "high" } else { "default" }
+    Notification {
+        title: mut_title,
+        body: out.to_str() ?? "",
+        priority: priority,
+        tags: "package",
+        click: click,
+    }
+}
+
+pub fn format_source(s: Source, added: Vec<Item>, removed: Vec<Item>) -> Notification {
+    if s.type == "json_value" {
+        let click = if s.link.len() > 0u64 { s.link.clone() } else { s.url.clone() }
+        return format_value_change(s, added, removed, click)
+    }
+    if s.type == "amazon" {
+        return format_amazon(s, added, removed)
+    }
+    if s.type == "parcel" {
+        return format_parcel(s, added, removed)
+    }
+    if s.type == "page_llm" {
+        let click = if s.link.len() > 0u64 { s.link.clone() } else { s.url.clone() }
+        return format_page_llm(s, added, removed, click)
+    }
+    if s.type == "github_file" {
+        let click = if s.url.len() > 0u64 { s.url.clone() } else { "" }
+        return format_github_file(s, added, click)
+    }
+    if s.type == "github_trending" {
+        return format_trending(s, added, "https://github.com/trending")
+    }
+    let click = if added.len() > 0u64 && added[0].link.len() > 0u64 {
+        added[0].link.clone()
+    } else if s.link.len() > 0u64 {
+        s.link.clone()
+    } else {
+        s.url.clone()
+    }
+    format_list_diff(s, added, removed, click)
+}

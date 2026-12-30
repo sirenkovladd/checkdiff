@@ -1,0 +1,236 @@
+namespace checkdiff
+
+fn lower_html_owned(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let bs: [u8] = s
+    for i in 0..bs.len() {
+        let b = bs[i]
+        if b >= 'A' && b <= 'Z' { out.push_byte(b + 32u8) } else { out.push_byte(b) }
+    }
+    out.to_str() ?? ""
+}
+
+pub struct HtmlSelector {
+    tag: str,
+    classes: Vec<str>,
+}
+
+pub fn parse_html_selector(s: str) -> HtmlSelector fails { Err } {
+    let t = s.trim()
+    if t == "" { fail Err.BadRequest { text: "html: empty selector" } }
+    let parts = t.split(".")
+    let tag = lower_html_owned((parts.get(0) ?? "").trim())
+    if tag == "" { fail Err.BadRequest { text: "html: selector \"${t}\" missing tag name" } }
+    let classes: Vec<str> = []
+    let i: u64 = 1
+    while i < parts.len() {
+        let c = (parts.get(i) ?? "").trim()
+        if c == "" { fail Err.BadRequest { text: "html: selector \"${t}\" has empty class" } }
+        classes.push(c.clone())
+        i += 1
+    }
+    HtmlSelector { tag: tag, classes: classes }
+}
+
+fn is_void_tag(tag: str) -> bool {
+    tag == "area" || tag == "base" || tag == "br" || tag == "col" || tag == "embed" ||
+    tag == "hr" || tag == "img" || tag == "input" || tag == "link" || tag == "meta" ||
+    tag == "param" || tag == "source" || tag == "track" || tag == "wbr"
+}
+
+fn find_sub(s: str, from: u64, to: u64, needle: str) -> Option<u64> {
+    std.text.find_sub_in(s, from, to, needle)
+}
+
+fn is_space_byte(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 12u8
+}
+
+fn class_attr_value(attrs: str) -> Option<str> {
+    let n = attrs.len()
+    let bs: [u8] = attrs
+    let i: u64 = 0
+    while i < n {
+        while i < n && (is_space_byte(bs[i]) || bs[i] == '/') { i += 1 }
+        if i >= n { break }
+        let name_start = i
+        while i < n && !is_space_byte(bs[i]) && bs[i] != '=' && bs[i] != '/' { i += 1 }
+        let name = lower_html_owned(attrs[name_start..i])
+        while i < n && is_space_byte(bs[i]) { i += 1 }
+        if i < n && bs[i] == '=' {
+            i += 1
+            while i < n && is_space_byte(bs[i]) { i += 1 }
+            if i < n && (bs[i] == '"' || bs[i] == '\'') {
+                let quote = bs[i]
+                i += 1
+                let val_start = i
+                while i < n && bs[i] != quote { i += 1 }
+                let val = attrs[val_start..i]
+                if i < n { i += 1 }
+                if name == "class" { return Option.Some(val.clone()) }
+            } else {
+                let val_start = i
+                while i < n && !is_space_byte(bs[i]) { i += 1 }
+                let val = attrs[val_start..i]
+                if name == "class" { return Option.Some(val.clone()) }
+            }
+        } else {
+            if name == "class" { return Option.Some("") }
+        }
+    }
+    Option.None
+}
+
+fn classes_match(attrs: str, wanted: Vec<str>) -> bool {
+    if wanted.len() == 0u64 { return true }
+    match class_attr_value(attrs) {
+        .None => false,
+        .Some(val) => {
+            let tokens = val.split_whitespace()
+            for w in wanted {
+                let found = false
+                for t in tokens {
+                    if t == w { found = true; break }
+                }
+                if !found { return false }
+            }
+            true
+        },
+    }
+}
+
+pub fn decode_entities(s: str) -> str {
+    let out = s.clone()
+    out = out.replace("&lt;", "<")
+    out = out.replace("&gt;", ">")
+    out = out.replace("&quot;", "\"")
+    out = out.replace("&#39;", "'")
+    out = out.replace("&apos;", "'")
+    out = out.replace("&nbsp;", " ")
+    out = out.replace("&amp;", "&")
+    out
+}
+
+pub fn normalize_ws(s: str) -> str {
+    let bs: [u8] = s
+    let out = std.bytes.Bytes.new()
+    let pending = false
+    for i in 0..bs.len() {
+        let b = bs[i]
+        if is_space_byte(b) {
+            if out.len() > 0u64 { pending = true }
+        } else {
+            if pending {
+                out.push_byte(' ')
+                pending = false
+            }
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+pub fn extract_matching_texts(body: str, selector: str) -> Vec<str> fails { Err } {
+    let sel = parse_html_selector(selector)?
+    let s = body
+    let n = s.len()
+    let bs: [u8] = s
+    let results: Vec<str> = []
+    let cap = std.bytes.Bytes.new()
+    let active = false
+    let cap_tag = ""
+    let depth: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let b = bs[i]
+        if b != '<' {
+            let start = i
+            while i < n && bs[i] != '<' { i += 1 }
+            if active { cap.push_str(s[start..i]) }
+            continue
+        }
+        // comment <!-- ... -->
+        if i + 3u64 < n && bs[i + 1u64] == '!' && bs[i + 2u64] == '-' && bs[i + 3u64] == '-' {
+            match find_sub(s, i + 4u64, n, "-->") {
+                .Some(pos) => { i = pos + 3u64; continue },
+                .None => { break },
+            }
+        }
+        if i + 1u64 < n && bs[i + 1u64] == '!' {
+            match find_sub(s, i + 2u64, n, ">") {
+                .Some(pos) => { i = pos + 1u64; continue },
+                .None => { break },
+            }
+        }
+        if i + 1u64 < n && bs[i + 1u64] == '/' {
+            // closing tag
+            let name_start = i + 2u64
+            let j = name_start
+            while j < n && !is_space_byte(bs[j]) && bs[j] != '>' { j += 1 }
+            let tag = lower_html_owned(s[name_start..j])
+            match find_sub(s, j, n, ">") {
+                .Some(end) => {
+                    if active && tag == cap_tag {
+                        if depth <= 1u64 {
+                            active = false
+                            let raw = decode_entities(cap.to_str() ?? "")
+                            let norm = normalize_ws(raw)
+                            if norm.len() > 0u64 { results.push(norm) }
+                            cap.clear()
+                        } else {
+                            depth -= 1u64
+                        }
+                    }
+                    i = end + 1u64
+                },
+                .None => { break },
+            }
+            continue
+        }
+        // opening tag
+        let name_start = i + 1u64
+        let j = name_start
+        while j < n && !is_space_byte(bs[j]) && bs[j] != '>' && bs[j] != '/' { j += 1 }
+        let tag = lower_html_owned(s[name_start..j])
+        // find end of tag, respecting quotes
+        let quote: u8 = 0
+        let end = j
+        let found_end = false
+        while end < n {
+            let c = bs[end]
+            if quote == 0 {
+                if c == '"' || c == '\'' { quote = c }
+                else if c == '>' { found_end = true; break }
+            } else if c == quote {
+                quote = 0
+            }
+            end += 1
+        }
+        if !found_end { break }
+        // self-closing check
+        let k = end
+        let self_closing = false
+        while k > j {
+            k -= 1
+            if !is_space_byte(bs[k]) {
+                self_closing = bs[k] == '/'
+                break
+            }
+        }
+        let attrs = s[j..end]
+        if active {
+            if tag == cap_tag && !self_closing && !is_void_tag(tag) {
+                depth += 1u64
+            }
+        } else {
+            if tag == sel.tag && !self_closing && !is_void_tag(tag) && classes_match(attrs, sel.classes) {
+                active = true
+                cap_tag = tag
+                depth = 1u64
+                cap.clear()
+            }
+        }
+        i = end + 1u64
+    }
+    results
+}

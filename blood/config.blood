@@ -1,0 +1,260 @@
+namespace checkdiff
+
+pub fn default_config() -> Config {
+    Config {
+        ntfy_server: "https://ntfy.sh",
+        ntfy_topic: "",
+        check_interval: "1h",
+        web_listen: "127.0.0.1:8080",
+        web_token: "",
+        llm_provider: "",
+        llm_server: "",
+        llm_model: "",
+        llm_api_key_env: "",
+        llm_api_key_file: "",
+        llm_api_key_path: "",
+        llm_max_tokens: 0,
+        sources: [],
+    }
+}
+
+pub fn parse_source_toml(v: toml.Value) -> Source {
+    let s = new_source()
+    s.id = v.get_str("id") ?? ""
+    s.name = v.get_str("name") ?? ""
+    s.type = v.get_str("type") ?? ""
+    s.url = v.get_str("url") ?? ""
+    s.owner = v.get_str("owner") ?? ""
+    s.repo = v.get_str("repo") ?? ""
+    s.ref = v.get_str("ref") ?? ""
+    s.path = v.get_str("path") ?? ""
+    s.selector = v.get_str("selector") ?? ""
+    s.prompt = v.get_str("prompt") ?? ""
+    s.llm_model = v.get_str("llm_model") ?? ""
+    s.items_path = v.get_str("items_path") ?? ""
+    s.id_field = v.get_str("id_field") ?? ""
+    s.title_field = v.get_str("title_field") ?? ""
+    s.link_field = v.get_str("link_field") ?? ""
+    s.link = v.get_str("link") ?? ""
+    s.league_id = v.get_int("league_id") ?? 0
+    s.team_id = v.get_int("team_id") ?? 0
+    s.client_id = v.get_int("client_id") ?? 0
+    s.tracking_no = v.get_str("tracking_no") ?? ""
+    s.server_name = v.get_str("server_name") ?? ""
+    s.topic = v.get_str("topic") ?? ""
+    s.check_interval = v.get_str("check_interval") ?? ""
+    s.cookies = v.get_str("cookies") ?? ""
+    s.referer = v.get_str("referer") ?? ""
+    s.ignore_removals = v.get_bool("ignore_removals") ?? false
+    s.hide_source = v.get_bool("hide_source") ?? false
+    s.forget_after = v.get_str("forget_after") ?? ""
+    s.enabled = v.get_bool("enabled") ?? true
+    if s.name == "" { s.name = s.id.clone() }
+    s
+}
+
+pub fn parse_config(text: str) -> Config fails { Err } {
+    let root = match try toml.parse(text) {
+        .Ok(v) => v,
+        .Err(_) => fail Err.BadRequest { text: "config: invalid TOML" },
+    }
+    let c = default_config()
+    if root.get_table("ntfy") is .Some(t) {
+        let server = t.get_str("server") ?? ""
+        if server.len() > 0u64 { c.ntfy_server = server }
+        c.ntfy_topic = t.get_str("topic") ?? ""
+    }
+    if root.get_table("check") is .Some(t) {
+        let iv = t.get_str("check_interval") ?? ""
+        if iv.len() > 0u64 { c.check_interval = iv }
+    }
+    if root.get_table("web") is .Some(t) {
+        let listen = t.get_str("listen") ?? ""
+        if listen.len() > 0u64 { c.web_listen = listen }
+        c.web_token = t.get_str("token") ?? ""
+    }
+    if root.get_table("llm") is .Some(t) {
+        c.llm_provider = t.get_str("provider") ?? ""
+        c.llm_server = t.get_str("server") ?? ""
+        c.llm_model = t.get_str("model") ?? ""
+        c.llm_api_key_env = t.get_str("api_key_env") ?? ""
+        c.llm_api_key_file = t.get_str("api_key_file") ?? ""
+        c.llm_api_key_path = t.get_str("api_key_path") ?? ""
+        c.llm_max_tokens = t.get_int("max_tokens") ?? 0
+    }
+    if c.ntfy_topic == "" {
+        fail Err.BadRequest { text: "config: ntfy.topic is required" }
+    }
+    if c.llm_model.len() > 0u64 {
+        if c.llm_provider.len() == 0u64 { c.llm_provider = "openai" }
+        if c.llm_server.len() == 0u64 { c.llm_server = "https://opencode.ai/zen/go/v1" }
+        if c.llm_api_key_env.len() == 0u64 && c.llm_api_key_file.len() == 0u64 {
+            c.llm_api_key_env = "OPENCODE_API_KEY"
+        }
+    }
+    if root.get_array("sources") is .Some(arr) {
+        for sv in arr {
+            let s = parse_source_toml(sv)
+            if s.id == "" { fail Err.BadRequest { text: "config: source id is required" } }
+            apply_source_defaults(mut s)
+            for prev in c.sources {
+                if prev.id == s.id {
+                    fail Err.BadRequest { text: "config: duplicate source id ${s.id}" }
+                }
+            }
+            c.sources.push(s)
+        }
+    }
+    c
+}
+
+pub fn toml_quote(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte('"')
+    let bs: [u8] = s
+    for i in 0..bs.len() {
+        let b = bs[i]
+        if b == '"' { out.push_str("\\\"") }
+        else if b == '\\' { out.push_str("\\\\") }
+        else if b == '\n' { out.push_str("\\n") }
+        else if b == '\r' { out.push_str("\\r") }
+        else if b == '\t' { out.push_str("\\t") }
+        else if b < 0x20u8 {
+            out.push_str("\\u00")
+            let hi = std.enc.hex_digit_upper(((b >> 4u8) & 0x0fu8).to_u64())
+            let lo = std.enc.hex_digit_upper((b & 0x0fu8).to_u64())
+            out.push_byte(hi)
+            out.push_byte(lo)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte('"')
+}
+
+fn toml_str_field(mut out: std.bytes.Bytes, key: str, val: str) {
+    if val.len() == 0u64 { return }
+    out.push_str(key)
+    out.push_str(" = ")
+    toml_quote(mut out, val)
+    out.push_byte('\n')
+}
+
+fn toml_int_field(mut out: std.bytes.Bytes, key: str, val: i64) {
+    if val == 0 { return }
+    out.push_str(key)
+    out.push_str(" = ")
+    out.push_i64(val)
+    out.push_byte('\n')
+}
+
+fn toml_bool_field(mut out: std.bytes.Bytes, key: str, val: bool) {
+    if !val { return }
+    out.push_str(key)
+    out.push_str(" = true\n")
+}
+
+pub fn write_config_toml(c: Config) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("[ntfy]\n")
+    toml_str_field(mut out, "server", c.ntfy_server)
+    toml_str_field(mut out, "topic", c.ntfy_topic)
+    out.push_str("\n[check]\n")
+    toml_str_field(mut out, "check_interval", c.check_interval)
+    out.push_str("\n[web]\n")
+    toml_str_field(mut out, "listen", c.web_listen)
+    toml_str_field(mut out, "token", c.web_token)
+    out.push_str("\n[llm]\n")
+    toml_str_field(mut out, "provider", c.llm_provider)
+    toml_str_field(mut out, "server", c.llm_server)
+    toml_str_field(mut out, "model", c.llm_model)
+    toml_str_field(mut out, "api_key_env", c.llm_api_key_env)
+    toml_str_field(mut out, "api_key_file", c.llm_api_key_file)
+    toml_str_field(mut out, "api_key_path", c.llm_api_key_path)
+    toml_int_field(mut out, "max_tokens", c.llm_max_tokens)
+    for s in c.sources {
+        out.push_str("\n[[sources]]\n")
+        toml_str_field(mut out, "id", s.id)
+        toml_str_field(mut out, "name", s.name)
+        toml_str_field(mut out, "type", s.type)
+        toml_str_field(mut out, "url", s.url)
+        toml_str_field(mut out, "owner", s.owner)
+        toml_str_field(mut out, "repo", s.repo)
+        toml_str_field(mut out, "ref", s.ref)
+        toml_str_field(mut out, "path", s.path)
+        toml_str_field(mut out, "selector", s.selector)
+        toml_str_field(mut out, "prompt", s.prompt)
+        toml_str_field(mut out, "llm_model", s.llm_model)
+        toml_str_field(mut out, "items_path", s.items_path)
+        toml_str_field(mut out, "id_field", s.id_field)
+        toml_str_field(mut out, "title_field", s.title_field)
+        toml_str_field(mut out, "link_field", s.link_field)
+        toml_str_field(mut out, "link", s.link)
+        toml_int_field(mut out, "league_id", s.league_id)
+        toml_int_field(mut out, "team_id", s.team_id)
+        toml_int_field(mut out, "client_id", s.client_id)
+        toml_str_field(mut out, "tracking_no", s.tracking_no)
+        toml_str_field(mut out, "server_name", s.server_name)
+        toml_str_field(mut out, "topic", s.topic)
+        toml_str_field(mut out, "check_interval", s.check_interval)
+        toml_str_field(mut out, "cookies", s.cookies)
+        toml_str_field(mut out, "referer", s.referer)
+        toml_bool_field(mut out, "ignore_removals", s.ignore_removals)
+        toml_bool_field(mut out, "hide_source", s.hide_source)
+        toml_str_field(mut out, "forget_after", s.forget_after)
+        out.push_str("enabled = ")
+        out.push_str(if s.enabled { "true\n" } else { "false\n" })
+    }
+    out.to_str() ?? ""
+}
+
+pub fn validate_source(s: Source) fails { Err } {
+    if s.id == "" { fail Err.BadRequest { text: "validate: id is required" } }
+    if s.type == "" { fail Err.BadRequest { text: "validate: type is required" } }
+    if !is_supported_type(s.type) {
+        fail Err.BadRequest { text: "validate: unknown type \"${s.type}\"" }
+    }
+    if s.type == "json" && s.url == "" {
+        fail Err.BadRequest { text: "validate: json requires url" }
+    }
+    if s.type == "json_value" && s.url == "" {
+        fail Err.BadRequest { text: "validate: json_value requires url" }
+    }
+    if s.type == "json_value" && s.path == "" {
+        fail Err.BadRequest { text: "validate: json_value requires path" }
+    }
+    if s.type == "html" && s.url == "" {
+        fail Err.BadRequest { text: "validate: html requires url" }
+    }
+    if s.type == "page_llm" && s.url == "" {
+        fail Err.BadRequest { text: "validate: page_llm requires url" }
+    }
+    if s.type == "github_file" {
+        if s.owner == "" || s.repo == "" || s.path == "" {
+            fail Err.BadRequest { text: "validate: github_file requires owner, repo and path" }
+        }
+    }
+}
+
+pub fn apply_source_defaults(mut s: Source) {
+    if s.name == "" { s.name = s.id.clone() }
+    if s.type == "html" && s.selector == "" { s.selector = "h3" }
+    if s.type == "page_llm" && s.selector == "" { s.selector = "main" }
+    if s.type == "json" {
+        if s.items_path == "" { s.items_path = "data" }
+        if s.id_field == "" { s.id_field = "id" }
+        if s.title_field == "" { s.title_field = "name" }
+    }
+    if s.type == "github_file" {
+        if s.ref == "" { s.ref = "HEAD" }
+        if s.url == "" {
+            s.url = "https://github.com/${s.owner}/${s.repo}/blob/${s.ref}/${s.path}"
+        }
+    }
+    if s.type == "github_trending" {
+        if s.url == "" { s.url = "https://github.com/trending" }
+        if s.forget_after == "" { s.forget_after = "720h" }
+    }
+    if s.type == "parcel" && s.server_name == "" {
+        s.server_name = "shipper.ubismartparcel.com"
+    }
+}

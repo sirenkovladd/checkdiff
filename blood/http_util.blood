@@ -1,0 +1,84 @@
+namespace checkdiff
+
+fn add_header(move req: http.ClientRequest, name: str, value: str) -> http.ClientRequest fails { Err } {
+    match try req.with_header(name, value) {
+        .Ok(r) => r,
+        .Err(_) => fail Err.Server { text: "invalid request header ${name}" },
+    }
+}
+
+pub fn i64_str(v: i64) -> str {
+    let s = std.text.with_capacity(24u64)
+    std.text.push_i64(mut s, v)
+    s
+}
+
+pub fn render_template(s: str, now_ns: i64) -> str {
+    if !s.contains("{") { return s.clone() }
+    let out = s.clone()
+    let iso = format_epoch_ns(now_ns)
+    let date = iso[0u64..10u64]
+    out = out.replace("{{.UnixMilli}}", i64_str(now_ns / 1_000_000))
+    out = out.replace("{{.Unix}}", i64_str(now_ns / 1_000_000_000))
+    out = out.replace("{{.ISO}}", iso)
+    out = out.replace("{{.Date}}", date.clone())
+    let rb = std.rand.stream_bytes(now_ns.to_u64(), 16u64)
+    let h = std.enc.hex_str(rb)
+    let uuid = "${h[0u64..8u64]}-${h[8u64..12u64]}-${h[12u64..16u64]}-${h[16u64..20u64]}-${h[20u64..32u64]}"
+    out = out.replace("{{.UUID}}", uuid)
+    out
+}
+
+pub fn http_get_headers(url: str, accept: str, extra: Vec<(str, str)>) -> Vec<u8> needs { http.Client } fails { Err } {
+    let req = http.ClientRequest.get(url)
+    let req = add_header(move req, "User-Agent", "checkdiff/0.1 (+https://github.com)")?
+    let req = if accept.len() > 0u64 { add_header(move req, "Accept", accept)? } else { req }
+    let req = req
+    for item in extra {
+        let (name, value) = item
+        req = add_header(move req, name, value)?
+    }
+    let resp = match try http.Client.execute(req) {
+        .Ok(r) => r,
+        .Err(e) => fail Err.Server { text: "GET ${url}: ${e.describe()}" },
+    }
+    if resp.status != 200u16 {
+        fail Err.Server { text: "GET ${url}: HTTP ${resp.status}" }
+    }
+    resp.body
+}
+
+pub fn http_get(url: str, accept: str) -> Vec<u8> needs { http.Client } fails { Err } {
+    http_get_headers(url, accept, [])?
+}
+
+pub fn http_post(url: str, content_type: str, body: str, extra: Vec<(str, str)>) -> Vec<u8> needs { http.Client } fails { Err } {
+    let req = http.ClientRequest.post(url).with_text_body(body)
+    let req = add_header(move req, "User-Agent", "checkdiff/0.1 (+https://github.com)")?
+    let req = add_header(move req, "Content-Type", content_type)?
+    let req = add_header(move req, "Accept", "application/json")?
+    let req = req
+    for item in extra {
+        let (name, value) = item
+        req = add_header(move req, name, value)?
+    }
+    let resp = match try http.Client.execute(req) {
+        .Ok(r) => r,
+        .Err(e) => fail Err.Server { text: "POST ${url}: ${e.describe()}" },
+    }
+    if resp.status / 100u16 != 2u16 {
+        fail Err.Server { text: "POST ${url}: HTTP ${resp.status}" }
+    }
+    resp.body
+}
+
+pub fn bytes_text(bytes: Vec<u8>) -> str {
+    std.text.from_utf8_lossy(bytes)
+}
+
+pub fn parse_json_doc(text: str) -> std.json.Doc fails { Err } {
+    match try std.json.Doc.parse(text) {
+        .Ok(d) => d,
+        .Err(_) => fail Err.Server { text: "invalid JSON response" },
+    }
+}

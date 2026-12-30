@@ -1,0 +1,376 @@
+namespace checkdiff
+
+pub service Store {
+    fn check_auth(token: str) -> bool
+    fn api_overview() -> str
+    fn api_state() -> str
+    fn api_config() -> str
+    fn api_sources() -> str
+    fn api_create_source(body: str) -> str fails { Err }
+    fn api_update_source(id: str, body: str) -> str fails { Err }
+    fn api_delete_source(id: str) -> () fails { Err }
+    fn api_content(id: str) -> str fails { Err }
+    fn api_trigger_run(id: str) -> () fails { Err }
+    fn api_update_settings(body: str) -> str fails { Err }
+    fn api_rotate_token() -> str fails { Err }
+    fn tick() -> ()
+}
+
+fn save_config_file(path: str, cfg: Config) needs { std.sys.Fs } fails { Err } {
+    let text = write_config_toml(cfg)
+    match try std.sys.Fs.write_atomic(path, std.bytes.of_str(text)) {
+        .Ok(_) => {},
+        .Err(_) => fail Err.Server { text: "write config failed" },
+    }
+}
+
+fn save_state_file(path: str, st: State) needs { std.sys.Fs } fails { Err } {
+    let text = state_json_pretty(st)
+    match try std.sys.Fs.write_atomic(path, std.bytes.of_str(text)) {
+        .Ok(_) => {},
+        .Err(_) => fail Err.Server { text: "write state failed" },
+    }
+}
+
+fn build_content_data(d: Data, id: str) -> ContentData fails { Err } {
+    let idx = match find_source_index(d.config.sources, id) {
+        .Some(i) => i,
+        .None => fail Err.NotFound { text: "source \"${id}\" not found" },
+    }
+    let src = d.config.sources[idx]
+    let cd = new_content_data()
+    cd.typ = src.type.clone()
+    if src.type == "json_value" || src.type == "amazon" || src.type == "page_llm" {
+        cd.single = true
+        match d.state.sources.get_view(id) {
+            .Some(ss) => {
+                for k in ss.items.keys_view() {
+                    cd.value = k.clone()
+                    break
+                }
+            },
+            .None => {},
+        }
+    } else {
+        match d.state.sources.get_view(id) {
+            .Some(ss) => {
+                for k in ss.items.keys_view() {
+                    cd.items.push(k.clone())
+                }
+                cd.items.sort()
+            },
+            .None => {},
+        }
+    }
+    cd
+}
+
+fn build_content_json(src: Source, cd: ContentData) -> str needs { std.sys.Process, std.sys.Clock } fails { Err } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"type\":")
+    push_json_string(mut out, cd.typ)
+    if cd.single {
+        out.push_str(",\"value\":")
+        push_json_string(mut out, cd.value)
+        out.push_byte('}')
+        return out.to_str() ?? "{}"
+    }
+    out.push_str(",\"items\":[")
+    let first = true
+    for id in cd.items {
+        if !first { out.push_byte(',') }
+        first = false
+        out.push_str("{\"id\":")
+        push_json_string(mut out, id)
+        out.push_str(",\"title\":")
+        push_json_string(mut out, id)
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+    if src.type == "github_file" {
+        let owner = render_template(src.owner, std.time.wall_ns())
+        let repo = render_template(src.repo, std.time.wall_ns())
+        let ref = if src.ref.len() > 0u64 { render_template(src.ref, std.time.wall_ns()) } else { "HEAD" }
+        let path = render_template(src.path, std.time.wall_ns())
+        let api_path = "repos/${owner}/${repo}/commits?path=${path}&sha=${ref}&per_page=1"
+        let stdout = gh_run(["api", api_path])?
+        let root = match try std.json.Value.parse(stdout) {
+            .Ok(v) => v,
+            .Err(_) => fail Err.Server { text: "decode gh commit: invalid JSON" },
+        }
+        let commit = match resolve_json_path(move root, "[0]") {
+            .Some(v) => v,
+            .None => fail Err.Server { text: "no commits found for ${owner}/${repo} path=${path} on ${ref}" },
+        }
+        let sha = jget_str(commit, "sha")
+        let html_url = jget_str(commit, "html_url")
+        let cobj = match commit.get_view("commit") {
+            .Some(v) => v,
+            .None => fail Err.Server { text: "commit object missing" },
+        }
+        let message = jget_str(cobj, "message")
+        let author_name = ""
+        let author_date = ""
+        if cobj.get_view("author") is .Some(a) {
+            author_name = jget_str(a, "name")
+            author_date = jget_str(a, "date")
+        }
+        out.push_str(",\"commit\":{\"sha\":")
+        push_json_string(mut out, sha)
+        out.push_str(",\"html_url\":")
+        push_json_string(mut out, html_url)
+        out.push_str(",\"commit\":{\"message\":")
+        push_json_string(mut out, message)
+        out.push_str(",\"author\":{\"name\":")
+        push_json_string(mut out, author_name)
+        out.push_str(",\"date\":")
+        push_json_string(mut out, author_date)
+        out.push_str("}}}")
+    }
+    out.push_byte('}')
+    out.to_str() ?? "{}"
+}
+
+fn notify_error(src: Source, cfg: Config, msg: str) needs { http.Client } {
+    let n = new_notification()
+    n.title = "⚠️ ${src.name}: check failed"
+    n.body = "Check failed for ${src.name}\n\nError: ${msg}\n\nSource: ${src.url}\n"
+    n.priority = "high"
+    n.tags = "warning"
+    n.click = if src.link.len() > 0u64 { src.link.clone() } else { src.url.clone() }
+    let topic = source_resolved_topic(src, cfg.ntfy_topic)
+    let _ = try publish_notification(cfg.ntfy_server, topic, n)
+}
+
+fn run_source_check(mut d: Data, s: Source, now_ns: i64, now_str: str) needs { http.Client, std.sys.Process, std.sys.Fs } {
+    let interval = source_resolved_interval(s, d.config.check_interval)
+    let next_run = match try next_run_after(interval, now_ns) {
+        .Ok(v) => v,
+        .Err(e) => {
+            let msg = err_text(e)
+            let prev = match d.state.sources.get_view(s.id) {
+                .Some(ss) => ss.last_error.clone(),
+                .None => "",
+            }
+            record_error(mut d.state, s.id, now_str.clone(), "", msg.clone())
+            let _ = try save_state_file(d.state_path, d.state)
+            if msg != prev { notify_error(s, d.config, msg) }
+            return
+        },
+    }
+    let fetched = try fetch_source(clone_source(s), now_ns)
+    let items = match fetched {
+        .Ok(v) => v,
+        .Err(e) => {
+            let msg = err_text(e)
+            let prev = match d.state.sources.get_view(s.id) {
+                .Some(ss) => ss.last_error.clone(),
+                .None => "",
+            }
+            record_error(mut d.state, s.id, now_str.clone(), next_run.clone(), msg.clone())
+            let _ = try save_state_file(d.state_path, d.state)
+            if msg != prev { notify_error(s, d.config, msg) }
+            return
+        },
+    }
+    let first_run = d.state.sources.get_view(s.id) is .None
+    if first_run {
+        remember(mut d.state, s.id, items, now_str.clone(), next_run.clone(), 0, 0, "")
+        let _ = try save_state_file(d.state_path, d.state)
+        return
+    }
+    let added: Vec<Item> = []
+    let removed: Vec<Item> = []
+    let cur_seen = Map.new<str, bool>()
+    for it in items {
+        cur_seen.insert(it.id.clone(), true)
+        let is_new = match d.state.sources.get_view(s.id) {
+            .Some(ss) => !ss.items.contains(it.id),
+            .None => true,
+        }
+        if is_new { added.push(clone_item(it)) }
+    }
+    if d.state.sources.get_view(s.id) is .Some(ss) {
+        for old_id in ss.items.keys_view() {
+            if !cur_seen.contains(old_id) {
+                removed.push(Item { id: old_id.clone(), title: old_id.clone(), body: "", link: "" })
+            }
+        }
+    }
+    let na = added.len()
+    let nr = removed.len()
+    if s.type == "github_trending" {
+        // The trending fetcher already dedupes across windows; ignore removals.
+    }
+    let notify_removed = removed
+    if s.type == "github_trending" {
+        notify_removed = []
+    } else if s.ignore_removals && (s.type == "html" || s.type == "json") {
+        notify_removed = []
+    }
+    if s.ignore_removals && na == 0u64 && nr > 0u64 {
+        remember(mut d.state, s.id, items, now_str.clone(), next_run.clone(), 0, nr, "")
+        let _ = try save_state_file(d.state_path, d.state)
+        return
+    }
+    if na == 0u64 && nr == 0u64 {
+        remember(mut d.state, s.id, items, now_str.clone(), next_run.clone(), 0, 0, "")
+        let _ = try save_state_file(d.state_path, d.state)
+        return
+    }
+    let n = format_source(s, added, notify_removed)
+    remember(mut d.state, s.id, items, now_str.clone(), next_run.clone(), na, nr, "")
+    let _ = try save_state_file(d.state_path, d.state)
+    if n.title.len() > 0u64 || n.body.len() > 0u64 {
+        let topic = source_resolved_topic(s, d.config.ntfy_topic)
+        let _ = try publish_notification(d.config.ntfy_server, topic, n)
+    }
+}
+
+fn is_due(d: Data, s: Source, now_ts: std.time.Timestamp) -> bool {
+    if d.pending.contains(s.id) { return true }
+    match d.state.sources.get_view(s.id) {
+        .None => true,
+        .Some(ss) => {
+            if ss.next_run.len() == 0u64 { return true }
+            match parse_timestamp(ss.next_run) {
+                .Some(t) => t <= now_ts,
+                .None => true,
+            }
+        },
+    }
+}
+
+fn run_due(mut d: Data) needs { http.Client, std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let now_ns = std.time.wall_ns()
+    let now_ts = std.sys.Clock.wall()
+    let now_str = std.time.format_rfc3339(now_ts)
+    let i: u64 = 0
+    while i < d.config.sources.len() {
+        let s = clone_source(d.config.sources[i])
+        if s.enabled && is_due(d, s, now_ts) {
+            if d.pending.contains(s.id) { let _ = d.pending.remove(s.id.clone()) }
+            run_source_check(mut d, s, now_ns, now_str)
+        }
+        i += 1
+    }
+}
+
+layer Store.Handle(move shared: std.sync.Shared<std.sync.Mutex<Data>>): Store needs { std.sys.Fs, std.sys.Clock, http.Client, std.sys.Process, std.sys.Random } {
+    fn check_auth(token: str) -> bool {
+        if token.len() == 0u64 { return false }
+        std.sync.Shared.with_mutex(shared, { d => d.config.web_token.len() > 0u64 && d.config.web_token == token })
+    }
+
+    fn api_overview() -> str {
+        std.sync.Shared.with_mutex(shared, { d => overview_json(d.config, d.state) })
+    }
+
+    fn api_state() -> str {
+        std.sync.Shared.with_mutex(shared, { d => states_map_json(d.state) })
+    }
+
+    fn api_config() -> str {
+        std.sync.Shared.with_mutex(shared, { d => config_json(d.config, true) })
+    }
+
+    fn api_sources() -> str {
+        std.sync.Shared.with_mutex(shared, { d => sources_json(d.config.sources) })
+    }
+
+    fn api_create_source(body: str) -> str fails { Err } {
+        let src = parse_source_body(body)?
+        std.sync.Shared.with_mutex(shared, { mut d => {
+            for existing in d.config.sources {
+                if existing.id == src.id {
+                    fail Err.BadRequest { text: "source \"${src.id}\" already exists" }
+                }
+            }
+            let j = source_json(src)
+            d.config.sources.push(src)
+            save_config_file(d.config_path, d.config)?
+            j
+        }})
+    }
+
+    fn api_update_source(id: str, body: str) -> str fails { Err } {
+        let parsed = parse_source_body(body)?
+        parsed.id = id.clone()
+        std.sync.Shared.with_mutex(shared, { mut d => {
+            let idx = match find_source_index(d.config.sources, id) {
+                .Some(i) => i,
+                .None => fail Err.NotFound { text: "source \"${id}\" not found" },
+            }
+            let j = source_json(parsed)
+            d.config.sources[idx] = parsed
+            save_config_file(d.config_path, d.config)?
+            j
+        }})
+    }
+
+    fn api_delete_source(id: str) -> () fails { Err } {
+        std.sync.Shared.with_mutex(shared, { mut d => {
+            let idx = match find_source_index(d.config.sources, id) {
+                .Some(i) => i,
+                .None => fail Err.NotFound { text: "source \"${id}\" not found" },
+            }
+            let _ = d.config.sources.try_remove(idx)
+            let _ = d.state.sources.remove(id)
+            save_config_file(d.config_path, d.config)?
+            save_state_file(d.state_path, d.state)?
+        }})
+    }
+
+    fn api_content(id: str) -> str fails { Err } {
+        let pair = std.sync.Shared.with_mutex(shared, { d => {
+            let idx = match find_source_index(d.config.sources, id) {
+                .Some(i) => i,
+                .None => fail Err.NotFound { text: "source \"${id}\" not found" },
+            }
+            let src = clone_source(d.config.sources[idx])
+            let cd = build_content_data(d, id)?
+            (src, cd)
+        }})
+        let (src, cd) = pair
+        build_content_json(src, cd)?
+    }
+
+    fn api_trigger_run(id: str) -> () fails { Err } {
+        std.sync.Shared.with_mutex(shared, { mut d => {
+            let idx = match find_source_index(d.config.sources, id) {
+                .Some(i) => i,
+                .None => fail Err.NotFound { text: "source \"${id}\" not found" },
+            }
+            let src = d.config.sources[idx]
+            if !src.enabled {
+                fail Err.NotFound { text: "source \"${id}\" is not running" }
+            }
+            d.pending.insert(id.clone(), true)
+        }})
+    }
+
+    fn api_update_settings(body: str) -> str fails { Err } {
+        std.sync.Shared.with_mutex(shared, { mut d => {
+            apply_settings_body(mut d.config, body)?
+            save_config_file(d.config_path, d.config)?
+            config_json(d.config, true)
+        }})
+    }
+
+    fn api_rotate_token() -> str fails { Err } {
+        let bytes = match try std.sys.Random.bytes(32u64) {
+            .Ok(b) => b,
+            .Err(_) => fail Err.Server { text: "generate token failed" },
+        }
+        let tok = std.enc.base64_str(bytes, std.enc.Base64.UrlNoPad)
+        std.sync.Shared.with_mutex(shared, { mut d => {
+            d.config.web_token = tok.clone()
+            save_config_file(d.config_path, d.config)?
+            "{\"token\":\"${tok}\"}"
+        }})
+    }
+
+    fn tick() -> () {
+        std.sync.Shared.with_mutex(shared, { mut d => run_due(mut d) })
+    }
+}

@@ -1,0 +1,728 @@
+namespace checkdiff
+
+// ---------- helpers ----------
+
+fn u64_str(v: u64) -> str {
+    let s = std.text.with_capacity(24u64)
+    std.text.push_u64(mut s, v)
+    s
+}
+
+fn upper_owned(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let bs: [u8] = s
+    for i in 0..bs.len() {
+        let b = bs[i]
+        if b >= 'a' && b <= 'z' { out.push_byte(b - 32u8) } else { out.push_byte(b) }
+    }
+    out.to_str() ?? ""
+}
+
+fn lower_owned(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let bs: [u8] = s
+    for i in 0..bs.len() {
+        let b = bs[i]
+        if b >= 'A' && b <= 'Z' { out.push_byte(b + 32u8) } else { out.push_byte(b) }
+    }
+    out.to_str() ?? ""
+}
+
+fn scalar_string(v: std.json.Value) -> str {
+    if v.as_str() is .Some(s) { return s.clone() }
+    if v.as_bool() is .Some(b) { return if b { "true" } else { "false" } }
+    if v.is_number() { return v.encode() }
+    ""
+}
+
+fn resolve_json_path(move root: std.json.Value, path: str) -> Option<std.json.Value> {
+    let p = path.trim()
+    if p == "" { return Option.Some(root) }
+    let cur = root
+    for part in p.split(".") {
+        if part == "" { continue }
+        let bs: [u8] = part
+        let idx: u64 = 0
+        while idx < bs.len() && bs[idx] != '[' { idx += 1 }
+        if idx > 0u64 {
+            let key = part[0u64..idx]
+            let next: Option<std.json.Value> = match cur {
+                .Object { keys, values } => {
+                    let found: Option<std.json.Value> = Option.None
+                    for k in 0..keys.len() {
+                        if keys[k] == key {
+                            found = Option.Some(values[k].clone())
+                            break
+                        }
+                    }
+                    found
+                },
+                _ => Option.None,
+            }
+            match next {
+                .Some(v) => { cur = v },
+                .None => return Option.None,
+            }
+        }
+        let i = idx
+        while i < bs.len() {
+            if bs[i] != '[' { return Option.None }
+            i += 1
+            let nstart = i
+            while i < bs.len() && bs[i] != ']' { i += 1 }
+            if i >= bs.len() { return Option.None }
+            let numstr = part[nstart..i]
+            if numstr.len() == 0u64 { return Option.None }
+            let nbs: [u8] = numstr
+            let n: u64 = 0
+            for k in 0..nbs.len() {
+                if nbs[k] < '0' || nbs[k] > '9' { return Option.None }
+                n = n * 10u64 + (nbs[k] - '0').to_u64()
+            }
+            let next: Option<std.json.Value> = match cur {
+                .List { items } => {
+                    if n < items.len() { Option.Some(items[n].clone()) } else { Option.None }
+                },
+                _ => Option.None,
+            }
+            match next {
+                .Some(v) => { cur = v },
+                .None => return Option.None,
+            }
+            i += 1
+        }
+    }
+    Option.Some(cur)
+}
+
+fn slice_owned(s: str, from: u64, to: u64) -> str {
+    let out = std.text.with_capacity(to - from)
+    out.push(s[from..to])
+    out
+}
+
+fn truncate_bytes(s: str, max: u64) -> str {
+    if s.len() <= max { return s.clone() }
+    let end = s.floor_char_boundary(max)
+    let out = std.text.with_capacity(end + 32u64)
+    out.push(s[0u64..end])
+    out.push("…(truncated)")
+    out
+}
+
+fn truncate_side(s: str, max: u64) -> str {
+    let t = s.trim()
+    truncate_bytes(t, max)
+}
+
+fn fetch_json_items(s: Source, now_ns: i64) -> Vec<Item> needs { http.Client } fails { Err } {
+    let url = render_template(s.url, now_ns)
+    let body = http_get(url.clone(), "application/json")?
+    let text = bytes_text(body)
+    let root = match try std.json.Value.parse(text) {
+        .Ok(v) => v,
+        .Err(_) => fail Err.Server { text: "invalid JSON response from ${url}" },
+    }
+    let ip = if s.items_path.len() > 0u64 { s.items_path.clone() } else { "data" }
+    let idf = if s.id_field.len() > 0u64 { s.id_field.clone() } else { "id" }
+    let tf = if s.title_field.len() > 0u64 { s.title_field.clone() } else { "name" }
+    let arr = match resolve_json_path(move root, ip) {
+        .Some(n) => n,
+        .None => fail Err.Server { text: "${url}: items path not found" },
+    }
+    let items: Vec<Item> = []
+    let seen = Map.new<str, bool>()
+    if arr is .List { items: raw_items } {
+        for i in 0..raw_items.len() {
+            let el = raw_items[i].clone()
+            if el is .Object { keys, values } {
+                let idv: Option<std.json.Value> = Option.None
+                let titlev: Option<std.json.Value> = Option.None
+                let linkv: Option<std.json.Value> = Option.None
+                for k in 0..keys.len() {
+                    if keys[k] == idf { idv = Option.Some(values[k].clone()) }
+                    if keys[k] == tf { titlev = Option.Some(values[k].clone()) }
+                    if s.link_field.len() > 0u64 && keys[k] == s.link_field { linkv = Option.Some(values[k].clone()) }
+                }
+                let id = match idv {
+                    .Some(v) => scalar_string(v),
+                    .None => "",
+                }
+                if id == "" { continue }
+                if seen.contains(id) { continue }
+                seen.insert(id.clone(), true)
+                let title = match titlev {
+                    .Some(v) => {
+                        let t = scalar_string(v)
+                        if t == "" { id.clone() } else { t }
+                    },
+                    .None => id.clone(),
+                }
+                let link = match linkv {
+                    .Some(v) => scalar_string(v),
+                    .None => "",
+                }
+                items.push(Item { id: id, title: title, body: "", link: link })
+            }
+        }
+    } else {
+        fail Err.Server { text: "${url}: items path is not an array" }
+    }
+    items
+}
+
+fn fetch_json_value(s: Source, now_ns: i64) -> Vec<Item> needs { http.Client } fails { Err } {
+    let url = render_template(s.url, now_ns)
+    let body = http_get(url.clone(), "application/json")?
+    let text = bytes_text(body)
+    let root = match try std.json.Value.parse(text) {
+        .Ok(v) => v,
+        .Err(_) => fail Err.Server { text: "invalid JSON response from ${url}" },
+    }
+    let node = match resolve_json_path(move root, s.path) {
+        .Some(n) => n,
+        .None => fail Err.Server { text: "${url}: path \"${s.path}\" not found" },
+    }
+    let value = scalar_string(node)
+    let items: Vec<Item> = []
+    items.push(Item { id: value.clone(), title: value, body: "", link: "" })
+    items
+}
+
+fn fetch_html_items(s: Source, now_ns: i64) -> Vec<Item> needs { http.Client } fails { Err } {
+    let url = render_template(s.url, now_ns)
+    let body = http_get(url.clone(), "")?
+    let text = bytes_text(body)
+    let selector = if s.selector.len() > 0u64 { s.selector.clone() } else { "h3" }
+    let texts = extract_matching_texts(text, selector.clone())?
+    if texts.len() == 0u64 {
+        fail Err.Server { text: "${url}: no matching elements for selector \"${selector}\"" }
+    }
+    let items: Vec<Item> = []
+    let seen = Map.new<str, bool>()
+    for t in move texts {
+        if seen.contains(t) { continue }
+        seen.insert(t.clone(), true)
+        items.push(Item { id: t.clone(), title: t, body: "", link: "" })
+    }
+    items
+}
+
+fn fetch_page_llm(s: Source, now_ns: i64) -> Vec<Item> needs { http.Client } fails { Err } {
+    let url = render_template(s.url, now_ns)
+    let body = http_get(url.clone(), "")?
+    let text = bytes_text(body)
+    let selector = if s.selector.len() > 0u64 { s.selector.clone() } else { "main" }
+    let texts = extract_matching_texts(text, selector.clone())?
+    if texts.len() == 0u64 {
+        fail Err.Server { text: "${url}: no matching elements for selector \"${selector}\"" }
+    }
+    let joined = std.text.with_capacity(1024u64)
+    let seen = Map.new<str, bool>()
+    let first = true
+    for t in move texts {
+        if seen.contains(t) { continue }
+        seen.insert(t.clone(), true)
+        if !first { joined.push("\n") }
+        first = false
+        joined.push(t.clone())
+    }
+    let capped = truncate_bytes(joined, 12000u64)
+    let items: Vec<Item> = []
+    items.push(Item { id: capped.clone(), title: capped, body: "", link: "" })
+    items
+}
+
+fn gh_run(args: Vec<str>) -> str needs { std.sys.Process } fails { Err } {
+    let cmd = std.sys.command("gh")
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    let out = match try std.sys.run_bytes(cmd, 8_388_608u64) {
+        .Ok(o) => o,
+        .Err(_) => fail Err.Server { text: "gh command failed (is gh installed and authenticated?)" },
+    }
+    match out.status {
+        .Code { code } => {
+            if code != 0u8 {
+                let err = std.text.from_utf8_lossy(out.stderr)
+                fail Err.Server { text: "gh failed: ${err.trim()}" }
+            }
+        },
+        _ => fail Err.Server { text: "gh command terminated by signal" },
+    }
+    std.text.from_utf8_lossy(out.stdout)
+}
+
+fn fetch_github_file(s: Source, now_ns: i64) -> Vec<Item> needs { std.sys.Process } fails { Err } {
+    let owner = render_template(s.owner, now_ns)
+    let repo = render_template(s.repo, now_ns)
+    let ref = if s.ref.len() > 0u64 { render_template(s.ref, now_ns) } else { "HEAD" }
+    let path = render_template(s.path, now_ns)
+    let api_path = "repos/${owner}/${repo}/contents/${path}?ref=${ref}"
+    let stdout = gh_run(["api", api_path.clone()])?
+    let doc = parse_json_doc(stdout)?
+    let root = doc.root()
+    let ty = node_str(root, "type")
+    if ty != "file" {
+        fail Err.Server { text: "gh api ${api_path}: not a file (type=\"${ty}\")" }
+    }
+    let encoding = node_str(root, "encoding")
+    let content = node_str(root, "content")
+    let raw: Vec<u8> = if encoding == "base64" {
+        let cleaned = content.replace("\n", "")
+        let b = std.bytes.of_str(cleaned)
+        match try std.enc.base64_decode_vec(b, std.enc.Base64.Standard) {
+            .Ok(v) => v,
+            .Err(_) => fail Err.Server { text: "gh api ${api_path}: base64 decode failed" },
+        }
+    } else if encoding == "" {
+        std.bytes.of_str(content)
+    } else {
+        fail Err.Server { text: "gh api ${api_path}: unsupported encoding \"${encoding}\"" }
+    }
+    let sha = node_str(root, "sha")
+    let size = node_u64(root, "size")
+    let id = if sha.len() > 0u64 {
+        sha
+    } else {
+        let h = std.crypto.sha256(raw)
+        let out = std.text.with_capacity(80u64)
+        out.push("sha256:")
+        out.push(std.enc.hex_str(h))
+        out
+    }
+    let body_text = truncate_bytes(bytes_text(raw.clone()), 4000u64)
+    let short_ref = if ref.len() > 12u64 { ref[0u64..12u64].clone() } else { ref.clone() }
+    let title = "${path} @ ${short_ref} (${size} bytes)"
+    let items: Vec<Item> = []
+    items.push(Item { id: id, title: title, body: body_text, link: "" })
+    items
+}
+
+fn is_two_segment_href(href: str) -> bool {
+    if !href.starts_with("/") { return false }
+    let bs: [u8] = href
+    let cut = bs.len()
+    let i: u64 = 1
+    while i < bs.len() {
+        if bs[i] == '?' || bs[i] == '#' { cut = i; break }
+        i += 1
+    }
+    // trim trailing/leading slashes inside href[1..cut]
+    let mut_start: u64 = 1
+    let mut_end: u64 = cut
+    while mut_start < mut_end && bs[mut_start] == '/' { mut_start += 1 }
+    while mut_end > mut_start && bs[mut_end - 1u64] == '/' { mut_end -= 1u64 }
+    if mut_start >= mut_end { return false }
+    let slashes: u64 = 0
+    let seg_len: u64 = 0
+    let i2: u64 = mut_start
+    while i2 < mut_end {
+        if bs[i2] == '/' {
+            if seg_len == 0u64 { return false }
+            slashes += 1
+            if slashes > 1u64 { return false }
+            seg_len = 0
+        } else {
+            seg_len += 1
+        }
+        i2 += 1
+    }
+    slashes == 1u64 && seg_len > 0u64
+}
+
+fn trending_href_from_block(block: str) -> str {
+    let bs: [u8] = block
+    let i: u64 = 0
+    while i < bs.len() {
+        let p = match std.text.find_sub_in(block, i, bs.len(), "href=") {
+            .Some(v) => v,
+            .None => return "",
+        }
+        let q = p + 5u64
+        if q >= bs.len() { return "" }
+        let quote = bs[q]
+        if quote != '"' && quote != '\'' { i = q; continue }
+        let start = q + 1u64
+        let j = start
+        while j < bs.len() && bs[j] != quote { j += 1 }
+        if j >= bs.len() { return "" }
+        let href = block[start..j]
+        if is_two_segment_href(href) { return slice_owned(block, start, j) }
+        i = j + 1u64
+    }
+    ""
+}
+
+fn parse_trending_page(body: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let bs: [u8] = body
+    let i: u64 = 0
+    while i < bs.len() {
+        let pos = std.text.find_sub_in(body, i, bs.len(), "<article")
+        match pos {
+            .None => break,
+            .Some(p) => {
+                let end = std.text.find_sub_in(body, p, bs.len(), ">") ?? bs.len()
+                let attrs = body[p + 8u64..end]
+                if attrs.contains("Box-row") {
+                    let close = std.text.find_sub_in(body, end, bs.len(), "</article>") ?? bs.len()
+                    let block = slice_owned(body, end, close)
+                    let href = trending_href_from_block(block)
+                    if href != "" {
+                        let name = href.trim_matches("/")
+                        if name.contains("/") {
+                            out.push((name.clone(), href))
+                        }
+                    }
+                    i = close + 10u64
+                } else {
+                    i = end + 1u64
+                }
+            },
+        }
+    }
+    out
+}
+
+fn fetch_github_trending(s: Source, now_ns: i64) -> Vec<Item> needs { http.Client } fails { Err } {
+    let base_in = if s.url.len() > 0u64 { render_template(s.url, now_ns) } else { "https://github.com/trending" }
+    let windows = ["daily", "weekly", "monthly"]
+    let seen = Map.new<str, bool>()
+    let items: Vec<Item> = []
+    for w in windows {
+        let sep = if base_in.contains("?") { "&" } else { "?" }
+        let url = "${base_in}${sep}since=${w}"
+        let body = http_get(url.clone(), "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")?
+        let text = bytes_text(body)
+        let repos = parse_trending_page(text)
+        if repos.len() == 0u64 {
+            fail Err.Server { text: "${url}: trending list not found (GitHub HTML may have changed)" }
+        }
+        for r in move repos {
+            let (name, _href) = r
+            let id = lower_owned(name)
+            if seen.contains(id) { continue }
+            seen.insert(id.clone(), true)
+            items.push(Item { id: id, title: name.clone(), body: w.clone(), link: "https://github.com/${name}" })
+        }
+    }
+    items
+}
+
+
+fn url_param(url: str, key: str) -> str {
+    let bs: [u8] = url
+    let q: u64 = bs.len() + 1u64
+    let i: u64 = 0
+    while i < bs.len() {
+        if bs[i] == '?' { q = i + 1u64; break }
+        i += 1
+    }
+    if q > bs.len() { return "" }
+    let fragment: u64 = bs.len()
+    let j: u64 = q
+    while j < bs.len() {
+        if bs[j] == '#' { fragment = j; break }
+        j += 1
+    }
+    let query = slice_owned(url, q, fragment)
+    for part in query.split("&") {
+        if part.starts_with("${key}=") {
+            let raw = part[key.len() + 1u64..]
+            let decoded = std.enc.percent_decode_form_bytes(std.bytes.of_str(raw)) ?? std.bytes.of_str(raw)
+            return std.text.from_utf8_lossy(decoded).trim().clone()
+        }
+    }
+    ""
+}
+
+fn percent_encode(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let bs: [u8] = s
+    for i in 0..bs.len() {
+        let b = bs[i]
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') ||
+            b == '-' || b == '_' || b == '.' || b == '~'
+        if ok {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(std.enc.hex_digit_upper(((b >> 4u8) & 0x0fu8).to_u64()))
+            out.push_byte(std.enc.hex_digit_upper((b & 0x0fu8).to_u64()))
+        }
+    }
+    out.to_str() ?? ""
+}
+
+fn fetch_costco(s: Source, now_ns: i64) -> Vec<Item> needs { http.Client } fails { Err } {
+    let rendered = render_template(s.url, now_ns)
+    let keyword = url_param(rendered, "keyword")
+    if keyword == "" {
+        fail Err.Server { text: "costco requires a keyword param in url" }
+    }
+    let url = "https://gdx-api.costco.com/catalog/search/api/v1/search/completeQuery?searchTerm=${percent_encode(keyword)}&visitorId="
+    let headers: Vec<(str, str)> = [
+        ("client-identifier", "168287ea-1201-45f6-9b45-5bbea49f8ee7"),
+        ("client_id", "CABC"),
+        ("locale", "en-CA"),
+        ("searchResultProvider", "GRS"),
+    ]
+    let body = http_get_headers(url, "application/json", headers)?
+    let text = bytes_text(body)
+    let root = match try std.json.Value.parse(text) {
+        .Ok(v) => v,
+        .Err(_) => fail Err.Server { text: "decode costco response: invalid JSON" },
+    }
+    let sug = match resolve_json_path(root, "suggestions") {
+        .Some(v) => v,
+        .None => fail Err.Server { text: "decode costco response: no suggestions key" },
+    }
+    let items: Vec<Item> = []
+    let seen = Map.new<str, bool>()
+    if sug is .List { items: raw } {
+        for i in 0..raw.len() {
+            let v = raw[i].clone()
+            let t = scalar_string(v).trim().clone()
+            if t == "" { continue }
+            if seen.contains(t) { continue }
+            seen.insert(t.clone(), true)
+            items.push(Item { id: t.clone(), title: t, body: "", link: "" })
+        }
+    } else {
+        fail Err.Server { text: "decode costco response: suggestions is not an array" }
+    }
+    items
+}
+
+fn clone_item_at(items: Vec<Item>, idx: u64) -> Item {
+    let it = items[idx]
+    clone_item(it)
+}
+
+fn parcel_numbers(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen = Map.new<str, bool>()
+    let bs: [u8] = raw
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= bs.len() {
+        let sep = i == bs.len() || bs[i] == ',' || bs[i] == ';' || bs[i] == ' ' || bs[i] == '\n' || bs[i] == '\r' || bs[i] == '\t'
+        if sep {
+            if i > start {
+                let piece = upper_owned(slice_owned(raw, start, i)).trim().clone()
+                if piece.len() > 0u64 && !seen.contains(piece) {
+                    seen.insert(piece.clone(), true)
+                    out.push(piece)
+                }
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    out
+}
+
+fn fetch_parcel(s: Source, now_ns: i64) -> Vec<Item> needs { http.Client } fails { Err } {
+    let nums = parcel_numbers(s.tracking_no)
+    if nums.len() == 0u64 {
+        fail Err.Server { text: "parcel requires tracking_no" }
+    }
+    let server = if s.server_name.trim().len() > 0u64 { s.server_name.trim().clone() } else { "shipper.ubismartparcel.com" }
+    let joined = std.text.join(nums, ",")
+    let body_out = std.bytes.Bytes.new()
+    body_out.push_str("{\"trackingNo\":")
+    push_json_string(mut body_out, joined)
+    body_out.push_str(",\"serverName\":")
+    push_json_string(mut body_out, server)
+    body_out.push_byte('}')
+    let payload = body_out.to_str() ?? "{}"
+    let headers: Vec<(str, str)> = [
+        ("Origin", "https://${server}"),
+        ("Referer", "https://${server}/"),
+    ]
+    let bytes = http_post("https://prod-integrator.etowertech.com/api/aggregator/v1/track/trackParcel", "application/json", payload, headers)?
+    let text = bytes_text(bytes)
+    let root = match try std.json.Value.parse(text) {
+        .Ok(v) => v,
+        .Err(_) => fail Err.Server { text: "parse tracking response: invalid JSON" },
+    }
+    let ok = jget_bool(root, "success", false)
+    let code = jget_str(root, "code")
+    let message = jget_str(root, "message")
+    if !ok {
+        fail Err.Server { text: "tracking lookup failed (code ${code}): ${message}" }
+    }
+    let events_node = match resolve_json_path(root, "data.trackParcelEvents") {
+        .Some(v) => v,
+        .None => fail Err.Server { text: "no tracking events returned (API shape may have changed)" },
+    }
+    let items: Vec<Item> = []
+    let seen = Map.new<str, bool>()
+    if events_node is .List { items: parcels } {
+        for i in 0..parcels.len() {
+            let parcel = parcels[i].clone()
+            let tracking_no = jget_str(parcel, "trackingNo")
+            let ev_node = match resolve_json_path(parcel, "events") {
+                .Some(v) => v,
+                .None => continue,
+            }
+            if ev_node is .List { items: events } {
+                for j in 0..events.len() {
+                    let ev = events[j].clone()
+                    let uuid = jget_str(ev, "uuid")
+                    let event_code = jget_str(ev, "eventCode")
+                    let event_time = jget_str(ev, "eventTime")
+                    let activity = jget_str(ev, "activity")
+                    let source_activity = jget_str(ev, "sourceActivity")
+                    let location = jget_str(ev, "location")
+                    let mut_stamp = event_time.trim().clone()
+                    if mut_stamp.len() == 0u64 { mut_stamp = uuid.trim().clone() }
+                    let id = "parcel:${tracking_no}:${mut_stamp}|${event_code}|${location}"
+                    if seen.contains(id) { continue }
+                    seen.insert(id.clone(), true)
+                    let mut_parts = ""
+                    let loc_trim = location.trim()
+                    let act_trim = activity.trim()
+                    if mut_stamp.len() > 0u64 { mut_parts = "${mut_parts}${mut_stamp}" }
+                    if loc_trim.len() > 0u64 {
+                        if mut_parts.len() > 0u64 { mut_parts = "${mut_parts} · " }
+                        mut_parts = "${mut_parts}${loc_trim}"
+                    }
+                    if act_trim.len() > 0u64 {
+                        if mut_parts.len() > 0u64 { mut_parts = "${mut_parts} · " }
+                        mut_parts = "${mut_parts}${act_trim}"
+                    }
+                    let mut_body = act_trim.clone()
+                    let src_trim = source_activity.trim()
+                    if src_trim.len() > 0u64 && src_trim != act_trim {
+                        mut_body = "${act_trim} (${src_trim})"
+                    }
+                    items.push(Item { id: id, title: mut_parts, body: mut_body, link: "" })
+                }
+            }
+        }
+    }
+    if items.len() == 0u64 {
+        fail Err.Server { text: "no tracking events returned (API shape may have changed)" }
+    }
+    items
+}
+
+fn fetch_amazon(s: Source, now_ns: i64) -> Vec<Item> needs { http.Client } fails { Err } {
+    let rendered = render_template(s.url, now_ns)
+    let headers: Vec<(str, str)> = []
+    if s.cookies.len() > 0u64 { headers.push(("Cookie", s.cookies.clone())) }
+    if s.referer.len() > 0u64 { headers.push(("Referer", s.referer.clone())) }
+    let bytes = http_get_headers(rendered.clone(), "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8", headers)?
+    let text = bytes_text(bytes)
+    if text.contains("pt-status-milestones") {
+        let aria = find_attr_near(text.clone(), "pt-status-milestones", "aria-label")
+        if aria.len() == 0u64 {
+            fail Err.Server { text: "delivery status div has no aria-label" }
+        }
+        let items: Vec<Item> = []
+        items.push(Item { id: aria.clone(), title: aria.clone(), body: aria, link: "" })
+        return items
+    }
+    // product page: div id="availability"
+    let availability = find_div_text_by_id(text, "availability")
+    if availability.len() == 0u64 {
+        fail Err.Server { text: "availability not found (page may require sign-in, show a captcha, or the HTML has changed)" }
+    }
+    let items: Vec<Item> = []
+    items.push(Item { id: availability.clone(), title: availability, body: "", link: "" })
+    items
+}
+
+fn find_attr_near(text: str, needle: str, attr: str) -> str {
+    let bs: [u8] = text
+    let p = match std.text.find_sub_in(text, 0u64, bs.len(), needle) {
+        .Some(v) => v,
+        .None => return "",
+    }
+    let start = if p > 400u64 { p - 400u64 } else { 0u64 }
+    let end = if p + 400u64 < text.len() { p + 400u64 } else { text.len() }
+    let window = slice_owned(text, start, end)
+    let wb: [u8] = window
+    let pos = match std.text.find_sub_in(window, 0u64, wb.len(), attr) {
+        .Some(v) => v,
+        .None => return "",
+    }
+    let i = pos + attr.len()
+    let j = i
+    while j < wb.len() && wb[j] != '=' && wb[j] != ' ' { return "" }
+    let k = j
+    while k < wb.len() && (wb[k] == '=' || wb[k] == ' ' || wb[k] == '\t' || wb[k] == '\n') { k += 1u64 }
+    if k >= wb.len() { return "" }
+    let quote = wb[k]
+    if quote == '"' || quote == '\'' {
+        let vstart = k + 1u64
+        let vend = vstart
+        while vend < wb.len() && wb[vend] != quote { vend += 1u64 }
+        return slice_owned(window, vstart, vend)
+    }
+    let vstart = k
+    let vend = vstart
+    while vend < wb.len() && wb[vend] != ' ' && wb[vend] != '>' { vend += 1u64 }
+    slice_owned(window, vstart, vend)
+}
+
+fn strip_html_tags(s: str) -> str {
+    let bs: [u8] = s
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < bs.len() {
+        if bs[i] == '<' {
+            while i < bs.len() && bs[i] != '>' { i += 1u64 }
+            if i < bs.len() { i += 1u64 }
+        } else {
+            out.push_byte(bs[i])
+            i += 1u64
+        }
+    }
+    out.to_str() ?? ""
+}
+
+fn find_div_text_by_id(text: str, id: str) -> str {
+    let needle = "id=\"${id}\""
+    let bs: [u8] = text
+    match std.text.find_sub_in(text, 0u64, bs.len(), needle) {
+        .None => "",
+        .Some(pos) => {
+            // find the enclosing '<div' before pos
+            let mut_start = pos
+            while mut_start > 0u64 && bs[mut_start] != '<' { mut_start -= 1u64 }
+            // find tag end '>'
+            let close = match std.text.find_sub_in(text, pos, bs.len(), ">") {
+                .Some(c) => c + 1u64,
+                .None => return "",
+            }
+            // find closing </div> (simple; assumes no nested div)
+            let end = match std.text.find_sub_in(text, close, bs.len(), "</div>") {
+                .Some(e) => e,
+                .None => bs.len(),
+            }
+            let raw = slice_owned(text, close, end)
+            let stripped = strip_html_tags(raw)
+            let decoded = decode_entities(stripped)
+            normalize_ws(decoded)
+        },
+    }
+}
+
+pub fn fetch_source(s: Source, now_ns: i64) -> Vec<Item> needs { http.Client, std.sys.Process } fails { Err } {
+    match s.type {
+        "json" => fetch_json_items(s, now_ns)?,
+        "json_value" => fetch_json_value(s, now_ns)?,
+        "html" => fetch_html_items(s, now_ns)?,
+        "page_llm" => fetch_page_llm(s, now_ns)?,
+        "github_file" => fetch_github_file(s, now_ns)?,
+        "github_trending" => fetch_github_trending(s, now_ns)?,
+        "costco" => fetch_costco(s, now_ns)?,
+        "parcel" => fetch_parcel(s, now_ns)?,
+        "amazon" => fetch_amazon(s, now_ns)?,
+        _ => fail Err.Server { text: "source type \"${s.type}\" is not implemented in the Blood build" },
+    }
+}

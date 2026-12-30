@@ -1,0 +1,130 @@
+namespace checkdiff
+
+pub fn clone_item(it: Item) -> Item {
+    Item { id: it.id.clone(), title: it.title.clone(), body: it.body.clone(), link: it.link.clone() }
+}
+
+pub fn push_source_json(mut out: std.bytes.Bytes, s: Source) {
+    out.push_byte('{')
+    push_json_key_str(mut out, "id", s.id, true)
+    push_json_key_str(mut out, "name", s.name, false)
+    push_json_key_str(mut out, "type", s.type, false)
+    if s.url.len() > 0u64 { push_json_key_str(mut out, "url", s.url, false) }
+    if s.owner.len() > 0u64 { push_json_key_str(mut out, "owner", s.owner, false) }
+    if s.repo.len() > 0u64 { push_json_key_str(mut out, "repo", s.repo, false) }
+    if s.ref.len() > 0u64 { push_json_key_str(mut out, "ref", s.ref, false) }
+    if s.path.len() > 0u64 { push_json_key_str(mut out, "path", s.path, false) }
+    if s.selector.len() > 0u64 { push_json_key_str(mut out, "selector", s.selector, false) }
+    if s.prompt.len() > 0u64 { push_json_key_str(mut out, "prompt", s.prompt, false) }
+    if s.llm_model.len() > 0u64 { push_json_key_str(mut out, "llm_model", s.llm_model, false) }
+    if s.items_path.len() > 0u64 { push_json_key_str(mut out, "items_path", s.items_path, false) }
+    if s.id_field.len() > 0u64 { push_json_key_str(mut out, "id_field", s.id_field, false) }
+    if s.title_field.len() > 0u64 { push_json_key_str(mut out, "title_field", s.title_field, false) }
+    if s.link_field.len() > 0u64 { push_json_key_str(mut out, "link_field", s.link_field, false) }
+    if s.link.len() > 0u64 { push_json_key_str(mut out, "link", s.link, false) }
+    if s.league_id != 0 { push_json_key_i64(mut out, "league_id", s.league_id, false) }
+    if s.team_id != 0 { push_json_key_i64(mut out, "team_id", s.team_id, false) }
+    if s.client_id != 0 { push_json_key_i64(mut out, "client_id", s.client_id, false) }
+    if s.tracking_no.len() > 0u64 { push_json_key_str(mut out, "tracking_no", s.tracking_no, false) }
+    if s.server_name.len() > 0u64 { push_json_key_str(mut out, "server_name", s.server_name, false) }
+    if s.topic.len() > 0u64 { push_json_key_str(mut out, "topic", s.topic, false) }
+    if s.check_interval.len() > 0u64 { push_json_key_str(mut out, "check_interval", s.check_interval, false) }
+    if s.cookies.len() > 0u64 { push_json_key_str(mut out, "cookies", s.cookies, false) }
+    if s.referer.len() > 0u64 { push_json_key_str(mut out, "referer", s.referer, false) }
+    if s.ignore_removals { push_json_key_bool(mut out, "ignore_removals", true, false) }
+    if s.hide_source { push_json_key_bool(mut out, "hide_source", true, false) }
+    if s.forget_after.len() > 0u64 { push_json_key_str(mut out, "forget_after", s.forget_after, false) }
+    push_json_key_bool(mut out, "enabled", s.enabled, false)
+    out.push_byte('}')
+}
+
+pub fn source_json(s: Source) -> str {
+    let out = std.bytes.Bytes.new()
+    push_source_json(mut out, s)
+    out.to_str() ?? "{}"
+}
+
+
+pub fn push_states_map_json(mut out: std.bytes.Bytes, st: State) {
+    out.push_byte('{')
+    let first = true
+    for id in st.sources.keys_view() {
+        if !first { out.push_byte(',') }
+        first = false
+        push_json_string(mut out, id)
+        out.push_byte(':')
+        let ss = st.sources.get(id) ?? new_source_state()
+        push_source_state_json(mut out, ss)
+    }
+    out.push_byte('}')
+}
+
+pub fn states_map_json(st: State) -> str {
+    let out = std.bytes.Bytes.new()
+    push_states_map_json(mut out, st)
+    out.to_str() ?? "{}"
+}
+
+pub fn push_sources_json(mut out: std.bytes.Bytes, sources: Vec<Source>) {
+    out.push_byte('[')
+    let first = true
+    for s in sources {
+        if !first { out.push_byte(',') }
+        first = false
+        push_source_json(mut out, s)
+    }
+    out.push_byte(']')
+}
+
+pub fn sources_json(sources: Vec<Source>) -> str {
+    let out = std.bytes.Bytes.new()
+    push_sources_json(mut out, sources)
+    out.to_str() ?? "[]"
+}
+
+pub fn push_config_json(mut out: std.bytes.Bytes, c: Config, mask_token: bool) {
+    out.push_byte('{')
+    out.push_str("\"ntfy\":{")
+        push_json_key_str(mut out, "server", c.ntfy_server, true)
+        push_json_key_str(mut out, "topic", c.ntfy_topic, false)
+        out.push_str("},\"check\":{")
+        push_json_key_str(mut out, "interval", c.check_interval, true)
+        out.push_str("},\"web\":{")
+        push_json_key_str(mut out, "listen", c.web_listen, true)
+        if c.web_token.len() > 0u64 {
+            if mask_token {
+                push_json_key_str(mut out, "token", "****", false)
+            } else {
+                push_json_key_str(mut out, "token", c.web_token, false)
+            }
+        }
+        out.push_str("},\"llm\":{")
+        push_json_key_str(mut out, "provider", c.llm_provider, true)
+        push_json_key_str(mut out, "server", c.llm_server, false)
+        push_json_key_str(mut out, "model", c.llm_model, false)
+        push_json_key_str(mut out, "api_key_env", c.llm_api_key_env, false)
+        push_json_key_str(mut out, "api_key_file", c.llm_api_key_file, false)
+        push_json_key_str(mut out, "api_key_path", c.llm_api_key_path, false)
+        push_json_key_i64(mut out, "max_tokens", c.llm_max_tokens, false)
+    out.push_str("},\"sources\":")
+    push_sources_json(mut out, c.sources)
+    out.push_byte('}')
+}
+
+pub fn config_json(c: Config, mask_token: bool) -> str {
+    let out = std.bytes.Bytes.new()
+    push_config_json(mut out, c, mask_token)
+    out.to_str() ?? "{}"
+}
+
+pub fn overview_json(c: Config, st: State) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"sources\":")
+    push_sources_json(mut out, c.sources)
+    out.push_str(",\"state\":")
+    push_states_map_json(mut out, st)
+    out.push_str(",\"config\":")
+    push_config_json(mut out, c, true)
+    out.push_byte('}')
+    out.to_str() ?? "{}"
+}
