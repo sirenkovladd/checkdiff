@@ -712,6 +712,735 @@ fn find_div_text_by_id(text: str, id: str) -> str {
     }
 }
 
+
+struct NfvlGame {
+    date: str,
+    status: str,
+    away: str,
+    home: str,
+    away_score: str,
+    home_score: str,
+    location: str,
+    game_id: u64,
+}
+
+fn tag_open_pos(s: str, tag: str, from: u64) -> u64 {
+    let needle = "<${tag}"
+    let pos = from
+    while pos + needle.len() <= s.len() {
+        match std.text.find_sub_in(s, pos, s.len(), needle) {
+            .None => return s.len(),
+            .Some(p) => {
+                let after = p + needle.len()
+                if after >= s.len() { return p }
+                let c = s.byte(after)
+                if c == ' ' || c == '>' || c == '\t' || c == '\n' || c == '\r' || c == '/' {
+                    return p
+                }
+                pos = after
+            },
+        }
+    }
+    s.len()
+}
+
+fn extract_tag_inner(s: str, tag: str, from: u64) -> Option<(str, u64, str)> {
+    let open = tag_open_pos(s, tag, from)
+    if open >= s.len() { return Option.None }
+    let gt = match std.text.find_sub_in(s, open, s.len(), ">") {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    let close = match std.text.find_sub_in(s, gt + 1u64, s.len(), "</${tag}>") {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    let inner = slice_owned(s, gt + 1u64, close)
+    let attrs = slice_owned(s, open + 1u64 + tag.len(), gt)
+    Option.Some((inner, close + tag.len() + 3u64, attrs))
+}
+
+fn extract_tag_blocks(s: str, tag: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let pos = 0u64
+    while pos < s.len() {
+        match extract_tag_inner(s, tag, pos) {
+            .Some(x) => {
+                let (inner, next_pos, _attrs) = x
+                out.push(inner)
+                pos = next_pos
+            },
+            .None => break,
+        }
+    }
+    out
+}
+
+fn extract_anchors(s: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let pos = 0u64
+    while pos < s.len() {
+        let open = tag_open_pos(s, "a", pos)
+        if open >= s.len() { break }
+        let gt = match std.text.find_sub_in(s, open, s.len(), ">") {
+            .Some(v) => v,
+            .None => break,
+        }
+        let close = match std.text.find_sub_in(s, gt + 1u64, s.len(), "</a>") {
+            .Some(v) => v,
+            .None => break,
+        }
+        let attrs = slice_owned(s, open + 2u64, gt)
+        let inner = slice_owned(s, gt + 1u64, close)
+        out.push((attrs, inner))
+        pos = close + 4u64
+    }
+    out
+}
+
+fn cell_text(cell: str) -> str {
+    normalize_ws(decode_entities(strip_html_tags(cell.clone())))
+}
+
+fn is_digits_text(t: str) -> bool {
+    if t.len() == 0u64 { return false }
+    let bs: [u8] = t
+    for i in 0..bs.len() {
+        if bs[i] < '0' || bs[i] > '9' { return false }
+    }
+    true
+}
+
+fn class_has_token(attrs: str, token: str) -> bool {
+    let cls = html_attr(attrs, "class")
+    for t in cls.split_whitespace() {
+        if t == token { return true }
+    }
+    false
+}
+
+fn nfvl_team_name(td: str) -> str {
+    let fallback = ""
+    for a in extract_anchors(td) {
+        let (attrs, inner) = a
+        let name = normalize_ws(decode_entities(strip_html_tags(inner)))
+        if name.len() == 0u64 { continue }
+        if class_has_token(attrs.clone(), "text-dark") { return name }
+        let href = html_attr(attrs, "href")
+        if fallback.len() == 0u64 && href.contains("stats_1team") { fallback = name }
+    }
+    fallback
+}
+
+fn nfvl_has_team_link(td: str) -> bool {
+    for a in extract_anchors(td) {
+        let (attrs, _inner) = a
+        if class_has_token(attrs.clone(), "text-dark") { return true }
+        if html_attr(attrs, "href").contains("stats_1team") { return true }
+    }
+    false
+}
+
+fn nfvl_cell_score(td: str) -> str {
+    if td.contains("fa-tshirt") { return "-" }
+    let t = cell_text(td)
+    let bs: [u8] = t
+    let out = std.bytes.Bytes.new()
+    for i in 0..bs.len() {
+        if bs[i] != 0xa0u8 && bs[i] != ' ' && bs[i] != '\n' && bs[i] != '\r' && bs[i] != '\t' { out.push_byte(bs[i]) }
+    }
+    let clean = out.to_str() ?? ""
+    if is_digits_text(clean) { clean } else { "-" }
+}
+
+fn parse_game_id_from_href(href: str) -> u64 {
+    match std.text.find_sub_in(href, 0u64, href.len(), "gameID=") {
+        .None => 0u64,
+        .Some(p) => {
+            let bs: [u8] = href
+            let i = p + 7u64
+            let n: u64 = 0
+            let j = i
+            while j < bs.len() && bs[j] >= '0' && bs[j] <= '9' {
+                n = n * 10u64 + (bs[j] - '0').to_u64()
+                j += 1u64
+            }
+            n
+        },
+    }
+}
+
+fn nfvl_row_game_id(tr: str) -> u64 {
+    for a in extract_anchors(tr) {
+        let (attrs, _inner) = a
+        let href = html_attr(attrs, "href")
+        let id = parse_game_id_from_href(href)
+        if id != 0u64 { return id }
+    }
+    0u64
+}
+
+fn nfvl_status_from(result_cell: str, away_score: str, home_score: str) -> str {
+    if away_score != "-" || home_score != "-" { return "Final" }
+    if result_cell.contains("Final") { return "Final (no scores)" }
+    // look for HH:MM AM/PM
+    let bs: [u8] = result_cell
+    for i in 0..bs.len() {
+        if bs[i] == ':' && i > 0u64 && i + 2u64 < bs.len() {
+            // digit before, two digits after, then optional space and AM/PM
+            let before = bs[i - 1u64]
+            let after1 = bs[i + 1u64]
+            let after2 = bs[i + 2u64]
+            if before >= '0' && before <= '9' && after1 >= '0' && after1 <= '9' && after2 >= '0' && after2 <= '9' {
+                let start = if i >= 2u64 && bs[i - 2u64] >= '0' && bs[i - 2u64] <= '9' { i - 2u64 } else { i - 1u64 }
+                let end = if i + 5u64 < bs.len() && bs[i + 3u64] == ' ' { i + 7u64 } else if i + 4u64 <= bs.len() { i + 6u64 } else { bs.len() }
+                let e = if end > bs.len() { bs.len() } else { end }
+                return slice_owned(result_cell, start, e)
+            }
+        }
+    }
+    "Scheduled"
+}
+
+fn parse_nfvl_row(cells: Vec<str>, date: str) -> Option<NfvlGame> {
+    if cells.len() < 6u64 { return Option.None }
+    let away_idx: u64 = 0
+    let away_score_idx: u64 = 0
+    let home_idx: u64 = 0
+    let home_score_idx: u64 = 0
+    let loc_idx: u64 = 0
+    if cells.len() >= 7u64 && is_digits_text(cell_text(cells.get(1) ?? "")) {
+        away_idx = 2u64
+        away_score_idx = 3u64
+        home_idx = 4u64
+        home_score_idx = 5u64
+        loc_idx = 6u64
+    } else {
+        if !nfvl_has_team_link(cells.get(1) ?? "") { return Option.None }
+        away_idx = 1u64
+        away_score_idx = 2u64
+        home_idx = 3u64
+        home_score_idx = 4u64
+        loc_idx = 5u64
+    }
+    let away_td = cells.get(away_idx) ?? ""
+    if !nfvl_has_team_link(away_td) { return Option.None }
+    let away = nfvl_team_name(away_td)
+    let home = nfvl_team_name(cells.get(home_idx) ?? "")
+    if away.len() == 0u64 || home.len() == 0u64 { return Option.None }
+    let away_score = nfvl_cell_score(cells.get(away_score_idx) ?? "")
+    let home_score = nfvl_cell_score(cells.get(home_score_idx) ?? "")
+    let result_cell = cell_text(cells.get(0) ?? "")
+    let status = nfvl_status_from(result_cell, away_score, home_score)
+    let location = cell_text(cells.get(loc_idx) ?? "")
+    Option.Some(NfvlGame {
+        date: date.clone(),
+        status: status,
+        away: away,
+        home: home,
+        away_score: away_score,
+        home_score: home_score,
+        location: location,
+        game_id: 0u64,
+    })
+}
+
+fn parse_nfvl_games(html: str) -> Vec<NfvlGame> {
+    let games: Vec<NfvlGame> = []
+    let pos = 0u64
+    let current_date = "Unknown"
+    while pos < html.len() {
+        let h5p = tag_open_pos(html, "h5", pos)
+        let trp = tag_open_pos(html, "tr", pos)
+        if h5p >= html.len() && trp >= html.len() { break }
+        if h5p <= trp {
+            match extract_tag_inner(html, "h5", h5p) {
+                .Some(x) => {
+                    let (inner, next_pos, attrs) = x
+                    if class_has_token(attrs, "h5heading") {
+                        let strongs = extract_tag_blocks(inner, "strong")
+                        if strongs.len() > 0u64 {
+                            let d = cell_text(strongs.get(0) ?? "")
+                            if d.len() > 0u64 { current_date = d }
+                        }
+                    }
+                    pos = next_pos
+                },
+                .None => break,
+            }
+        } else {
+            match extract_tag_inner(html, "tr", trp) {
+                .Some(x) => {
+                    let (inner, next_pos, _attrs) = x
+                    let cells = extract_tag_blocks(inner.clone(), "td")
+                    if cells.len() >= 6u64 {
+                        let maybe_game = parse_nfvl_row(cells, current_date.clone())
+                        if maybe_game is .Some(g0) {
+                            let gid = nfvl_row_game_id(inner)
+                            let g = g0
+                            g.game_id = gid
+                            games.push(g)
+                        }
+                    }
+                    pos = next_pos
+                },
+                .None => break,
+            }
+        }
+    }
+    games
+}
+
+fn nfvl_canonical_url(s: Source) -> str {
+    let cid = if s.client_id != 0 { s.client_id } else { 2768 }
+    "https://www.nfvl.ca/leagues/schedules.cfm?clientid=${cid}&leagueID=${s.league_id}&schedType=main&printPage=0"
+}
+
+fn fetch_nfvl(s: Source, now_ns: i64) -> Vec<Item> needs { http.Client } fails { Err } {
+    if s.league_id == 0 || s.team_id == 0 {
+        fail Err.Server { text: "nfvl requires league_id and team_id" }
+    }
+    let rendered = render_template(s.url, now_ns)
+    let url = if rendered.trim().len() > 0u64 { rendered } else { nfvl_canonical_url(s) }
+    let form = "monthID=0&selectedTeamID=${s.team_id}&gameType="
+    let headers: Vec<(str, str)> = [
+        ("Referer", url.clone()),
+        ("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36"),
+        ("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"),
+    ]
+    let bytes = http_post(url, "application/x-www-form-urlencoded", form, headers)?
+    let html = bytes_text(bytes)
+    let games = parse_nfvl_games(html)
+    if games.len() == 0u64 {
+        fail Err.Server { text: "no games parsed (page structure may have changed)" }
+    }
+    let cid = if s.client_id != 0 { s.client_id } else { 2768 }
+    let items: Vec<Item> = []
+    for g in move games {
+        let id = if g.game_id != 0u64 { "nfvl:${g.game_id}" } else { "nfvl:${g.date}|${g.away}|${g.home}" }
+        let link = if g.game_id != 0u64 {
+            "https://www.nfvl.ca/leagues/boxscores_volleyball.cfm?clientID=${cid}&leagueID=${s.league_id}&gameID=${g.game_id}"
+        } else { url.clone() }
+        let title = "${g.date} ${g.status}: ${g.away} vs ${g.home} @ ${g.location}"
+        let body = "${g.away} ${g.away_score}-${g.home_score} ${g.home}\n${g.status} @ ${g.location}"
+        items.push(Item { id: id, title: title, body: body, link: link })
+    }
+    items
+}
+
+
+struct T17Parcel {
+    number: str,
+    first_car: i64,
+    second_car: i64,
+    last_event: str,
+    package_state: i64,
+    remark: str,
+    tag: i64,
+}
+
+struct T17Event {
+    time_iso: str,
+    time_utc: str,
+    description: str,
+    location: str,
+    sub_status: str,
+    raw_date: str,
+    raw_time: str,
+    provider: str,
+}
+
+struct T17Detail {
+    number: str,
+    status: str,
+    sub_status: str,
+    carrier: str,
+    events: Vec<T17Event>,
+}
+
+fn track17_cookie_value(cookies: str, name: str) -> str {
+    for part in cookies.split(";") {
+        let t = part.trim()
+        let bs: [u8] = t
+        let i: u64 = 0
+        while i < bs.len() && bs[i] != '=' { i += 1 }
+        if i < bs.len() {
+            let k = t[0u64..i].trim()
+            if k == name {
+                return t[i + 1u64..].trim().clone()
+            }
+        }
+    }
+    ""
+}
+
+fn track17_post(endpoint: str, cookies: str, body: str) -> Vec<u8> needs { http.Client } fails { Err } {
+    let headers: Vec<(str, str)> = [
+        ("Cookie", cookies.clone()),
+        ("Origin", "https://admin.17track.net"),
+        ("Referer", "https://admin.17track.net/buyer/shipment"),
+        ("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36"),
+        ("Accept", "application/json, text/plain, */*"),
+    ]
+    let csrf = track17_cookie_value(cookies, "csrf_token")
+    if csrf.len() > 0u64 { headers.push(("X-CSRF-Token", csrf)) }
+    http_post(endpoint, "application/json", body, headers)?
+}
+
+fn track17_list_body(page: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"version\":\"1.0\",\"timeZoneOffset\":0,\"method\":\"GetTrackInfoList\",\"param\":{\"PackageState\":\"\",\"IsArchived\":false,\"Page\":")
+    out.push_u64(page)
+    out.push_str(",\"ob\":2}}")
+    out.to_str() ?? "{}"
+}
+
+fn track17_fetch_list(cookies: str) -> Vec<T17Parcel> needs { http.Client } fails { Err } {
+    let all: Vec<T17Parcel> = []
+    let page: u64 = 1
+    while page <= 50u64 {
+        let body = track17_list_body(page)
+        let bytes = track17_post("https://buyer.17track.net/orderapi/call", cookies, body)?
+        let text = bytes_text(bytes)
+        let root = match try std.json.Value.parse(text) {
+            .Ok(v) => v,
+            .Err(_) => fail Err.Server { text: "parse 17track list response: invalid JSON" },
+        }
+        let code = jget_i64(root, "Code", 0)
+        let msg = jget_str(root, "Message")
+        if code != 0 {
+            fail Err.Server { text: "17track list lookup failed (code ${code}): ${msg}" }
+        }
+        let arr = resolve_json_path(root, "Json") ?? std.json.Value.Null
+        let count: u64 = 0
+        if arr is .List { items } {
+            for i in 0..items.len() {
+                let p = items[i].clone()
+                let num = jget_str(p, "FTrackNo").trim().clone()
+                if num.len() == 0u64 { continue }
+                all.push(T17Parcel {
+                    number: num,
+                    first_car: jget_i64(p.clone(), "FFirstCarrier", 0),
+                    second_car: jget_i64(p.clone(), "FSecondCarrier", 0),
+                    last_event: jget_str(p.clone(), "FLastEvent"),
+                    package_state: jget_i64(p.clone(), "FPackageState", 0),
+                    remark: jget_str(p, "FRemark"),
+                    tag: jget_i64(p, "tag", 0),
+                })
+                count += 1u64
+            }
+        }
+        if count == 0u64 { break }
+        page += 1u64
+    }
+    all
+}
+
+fn track17_event_from(v: std.json.Value, provider: str) -> T17Event {
+    let time_iso = jget_str(v.clone(), "time_iso")
+    let time_utc = jget_str(v.clone(), "time_utc")
+    let description = jget_str(v.clone(), "description")
+    let location = jget_str(v.clone(), "location")
+    let sub_status = jget_str(v.clone(), "sub_status")
+    let raw_date = ""
+    let raw_time = ""
+    if resolve_json_path(v.clone(), "time_raw") is .Some(raw) {
+        raw_date = jget_str(raw.clone(), "date")
+        raw_time = jget_str(raw, "time")
+    }
+    T17Event { time_iso, time_utc, description, location, sub_status, raw_date, raw_time, provider: provider.clone() }
+}
+
+fn track17_fetch_detail_batch(cookies: str, parcels: Vec<T17Parcel>) -> Vec<T17Detail> needs { http.Client } fails { Err } {
+    let out: Vec<T17Detail> = []
+    let body_out = std.bytes.Bytes.new()
+    body_out.push_str("{\"data\":[")
+    let first = true
+    for p in parcels {
+        if !first { body_out.push_byte(',') }
+        first = false
+        body_out.push_str("{\"num\":")
+        push_json_string(mut body_out, p.number)
+        body_out.push_str(",\"fc\":")
+        body_out.push_i64(p.first_car)
+        body_out.push_str(",\"sc\":")
+        body_out.push_i64(p.second_car)
+        body_out.push_byte('}')
+    }
+    body_out.push_str("],\"guid\":\"\",\"timeZoneOffset\":0,\"sign\":\"\"}")
+    let payload = body_out.to_str() ?? "{}"
+    let bytes = track17_post("https://t.17track.net/track/restapi", cookies, payload)?
+    let text = bytes_text(bytes)
+    let root = match try std.json.Value.parse(text) {
+        .Ok(v) => v,
+        .Err(_) => fail Err.Server { text: "parse 17track detail response: invalid JSON" },
+    }
+    let meta_code = 0
+    let meta_msg = ""
+    if resolve_json_path(root.clone(), "meta") is .Some(meta) {
+        meta_code = jget_i64(meta.clone(), "code", 0)
+        meta_msg = jget_str(meta, "message")
+    }
+    if meta_code != 0 && meta_code != 200 {
+        fail Err.Server { text: "17track detail lookup failed (code ${meta_code}): ${meta_msg}" }
+    }
+    let shipments = resolve_json_path(root, "shipments") ?? std.json.Value.Null
+    if shipments is .List { items } {
+        for i in 0..items.len() {
+            let ship = items[i].clone()
+            let number = jget_str(ship.clone(), "number")
+            if number.len() == 0u64 { continue }
+            let status = ""
+            let sub_status = ""
+            let carrier = ""
+            let events: Vec<T17Event> = []
+            if resolve_json_path(ship.clone(), "shipment") is .Some(sm) {
+                if resolve_json_path(sm.clone(), "latest_status") is .Some(ls) {
+                    status = jget_str(ls.clone(), "status")
+                    sub_status = jget_str(ls, "sub_status")
+                }
+                if resolve_json_path(sm.clone(), "tracking") is .Some(tr) {
+                    let provs = resolve_json_path(tr, "providers") ?? std.json.Value.Null
+                    if provs is .List { items: plist } {
+                        for j in 0..plist.len() {
+                            let prov = plist[j].clone()
+                            let pname = ""
+                            if resolve_json_path(prov.clone(), "provider") is .Some(pi) {
+                                pname = jget_str(pi, "name")
+                            }
+                            if carrier.len() == 0u64 && pname.len() > 0u64 { carrier = pname.clone() }
+                            let evs = resolve_json_path(prov, "events") ?? std.json.Value.Null
+                            if evs is .List { items: elist } {
+                                for k in 0..elist.len() {
+                                    events.push(track17_event_from(elist[k].clone(), pname.clone()))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            out.push(T17Detail { number: number, status: status, sub_status: sub_status, carrier: carrier, events: events })
+        }
+    }
+    out
+}
+
+fn track17_package_state(n: i64) -> str {
+    match n {
+        0 => "NotFound",
+        5 => "InfoReceived",
+        10 => "InTransit",
+        20 => "Expired",
+        30 => "AvailableForPickup",
+        32 => "OutForDelivery",
+        35 => "DeliveryFailure",
+        40 => "Delivered",
+        50 => "Exception",
+        _ => "status ${n}",
+    }
+}
+
+fn humanize_track17(s: str) -> str {
+    let t = s.trim()
+    if t.len() == 0u64 { return "" }
+    let parts = t.split("_")
+    let out_parts: Vec<str> = []
+    for p in parts {
+        let bs: [u8] = p
+        let seg = std.bytes.Bytes.new()
+        for i in 0..bs.len() {
+            let b = bs[i]
+            if b >= 'A' && b <= 'Z' && i > 0u64 { seg.push_byte(' ') }
+            seg.push_byte(b)
+        }
+        out_parts.push(seg.to_str() ?? "")
+    }
+    std.text.join(out_parts, " · ")
+}
+
+fn track17_status_label(status: str, sub: str) -> str {
+    let s = humanize_track17(status)
+    if sub.trim().len() > 0u64 {
+        "${s} · ${humanize_track17(sub)}"
+    } else { s }
+}
+
+fn track17_stamp(ev: T17Event) -> str {
+    if ev.raw_date.len() > 0u64 {
+        let t = ev.raw_time.trim()
+        if t.len() >= 5u64 {
+            return "${ev.raw_date} ${t[0u64..5u64]}"
+        }
+        return "${ev.raw_date} ${t}"
+    }
+    if ev.time_iso.len() > 0u64 {
+        return ev.time_iso.replace("T", " ")
+    }
+    ev.time_utc.trim().clone()
+}
+
+fn track17_link(num: str, first_car: i64, second_car: i64) -> str {
+    let link = "https://t.17track.net/en#nums=${num}"
+    if first_car > 0 {
+        link = "${link}&fc=${first_car}&sc=${second_car}"
+    }
+    link
+}
+
+fn fetch_track17(s: Source, now_ns: i64) -> Vec<Item> needs { http.Client } fails { Err } {
+    let _ = now_ns
+    let cookies = s.cookies.trim().clone()
+    if cookies.len() == 0u64 {
+        fail Err.Server { text: "track17 requires cookies (logged-in admin.17track.net Cookie header)" }
+    }
+    let parcels = track17_fetch_list(cookies.clone())?
+    if parcels.len() == 0u64 { return [] }
+    let details: Vec<T17Detail> = []
+    let i: u64 = 0
+    while i < parcels.len() {
+        let batch: Vec<T17Parcel> = []
+        let end = if i + 10u64 < parcels.len() { i + 10u64 } else { parcels.len() }
+        let j = i
+        while j < end {
+            batch.push(T17Parcel {
+                number: parcels[j].number.clone(),
+                first_car: parcels[j].first_car,
+                second_car: parcels[j].second_car,
+                last_event: parcels[j].last_event.clone(),
+                package_state: parcels[j].package_state,
+                remark: parcels[j].remark.clone(),
+                tag: parcels[j].tag,
+            })
+            j += 1u64
+        }
+        match try track17_fetch_detail_batch(cookies, batch) {
+            .Ok(list) => {
+                for d in move list { details.push(d) }
+            },
+            .Err(_) => { break },
+        }
+        i += 10u64
+    }
+    let items: Vec<Item> = []
+    let seen = Map.new<str, bool>()
+    for p in parcels {
+        let num = std.text.ascii_upper_str(p.number.trim())
+        if num.len() == 0u64 { continue }
+        let link = track17_link(num.clone(), p.first_car, p.second_car)
+        let detail: Option<T17Detail> = Option.None
+        for d in details {
+            if std.text.ascii_upper_str(d.number.trim()) == num {
+                detail = Option.Some(T17Detail { number: d.number.clone(), status: d.status.clone(), sub_status: d.sub_status.clone(), carrier: d.carrier.clone(), events: [] })
+                break
+            }
+        }
+        let status = ""
+        let sub_status = ""
+        let carrier = ""
+        if detail is .Some(dh) {
+            status = dh.status.trim().clone()
+            sub_status = dh.sub_status.trim().clone()
+            carrier = dh.carrier.trim().clone()
+        }
+        if status.len() == 0u64 { status = track17_package_state(p.package_state) }
+        if carrier.len() == 0u64 && p.first_car > 0 { carrier = "carrier ${p.first_car}" }
+        // Full event lists from details:
+        let events: Vec<T17Event> = []
+        for d in details {
+            if std.text.ascii_upper_str(d.number.trim()) == num {
+                for ev in d.events { events.push(clone_t17_event(ev)) }
+            }
+        }
+        if events.len() == 0u64 && p.last_event.trim().len() > 0u64 {
+            match try std.json.Value.parse(p.last_event) {
+                .Ok(le) => {
+                    let desc = jget_str(le.clone(), "z").trim().clone()
+                    let loc = jget_str(le.clone(), "c").trim().clone()
+                    let stamp = jget_str(le.clone(), "a").trim().clone()
+                    let mut_d = ""
+                    let mut_t = ""
+                    if resolve_json_path(le.clone(), "dd") is .Some(dd) {
+                        mut_d = jget_str(dd.clone(), "d")
+                        mut_t = jget_str(dd, "t")
+                    }
+                    let mut_id = "${mut_d}T${mut_t}"
+                    if mut_id == "T" || mut_id.len() == 0u64 { mut_id = stamp.clone() }
+                    let ps = jget_str(le.clone(), "ps")
+                    if mut_id.len() > 0u64 && desc.len() > 0u64 {
+                        let id = "track17:${num}:event|${mut_id}|${ps}|${loc}"
+                        if !seen.contains(id) {
+                            seen.insert(id.clone(), true)
+                            let mut_title = num.clone()
+                            if stamp.len() > 0u64 { mut_title = "${mut_title} · ${stamp}" }
+                            if loc.len() > 0u64 { mut_title = "${mut_title} · ${loc}" }
+                            mut_title = "${mut_title} · ${desc}"
+                            items.push(Item { id: id, title: mut_title, body: desc, link: link.clone() })
+                        }
+                    }
+                },
+                .Err(_) => {},
+            }
+        }
+        for ev in events {
+            let stamp = track17_stamp(clone_t17_event(ev))
+            let id_time = if ev.time_utc.trim().len() > 0u64 { ev.time_utc.trim().clone() } else { stamp.clone() }
+            if id_time.len() == 0u64 { continue }
+            let desc = ev.description.trim().clone()
+            let loc = ev.location.trim().clone()
+            let sub = ev.sub_status.trim().clone()
+            let id = "track17:${num}:event|${id_time}|${sub}|${loc}"
+            if seen.contains(id) { continue }
+            seen.insert(id.clone(), true)
+            let mut_title = num.clone()
+            if stamp.len() > 0u64 { mut_title = "${mut_title} · ${stamp}" }
+            if loc.len() > 0u64 { mut_title = "${mut_title} · ${loc}" }
+            if desc.len() > 0u64 { mut_title = "${mut_title} · ${desc}" }
+            let mut_body = desc.clone()
+            if ev.provider.trim().len() > 0u64 {
+                if mut_body.len() > 0u64 { mut_body = "${mut_body} (${ev.provider.trim()})" } else { mut_body = ev.provider.trim().clone() }
+            }
+            items.push(Item { id: id, title: mut_title, body: mut_body, link: link.clone() })
+        }
+        if status.len() > 0u64 {
+            let id = "track17:${num}:status|${status}"
+            if !seen.contains(id) {
+                seen.insert(id.clone(), true)
+                let title = "${num} · ${track17_status_label(status.clone(), sub_status.clone())}"
+                let mut_body = status.clone()
+                if sub_status.len() > 0u64 { mut_body = "${status} / ${sub_status}" }
+                items.push(Item { id: id, title: title, body: mut_body, link: link.clone() })
+            }
+        }
+        let remark = p.remark.trim().clone()
+        if remark.len() > 0u64 || p.tag != 0 {
+            let id = "track17:${num}:meta|tag=${p.tag}|remark=${remark}"
+            if !seen.contains(id) {
+                seen.insert(id.clone(), true)
+                let mut_title = num.clone()
+                if remark.len() > 0u64 { mut_title = "${mut_title} · memo: ${remark}" }
+                if p.tag != 0 { mut_title = "${mut_title} · tag ${p.tag}" }
+                items.push(Item { id: id, title: mut_title, body: remark, link: link.clone() })
+            }
+        }
+        let parcel_id = "track17:${num}:parcel|${p.first_car}"
+        if !seen.contains(parcel_id) {
+            seen.insert(parcel_id.clone(), true)
+            let mut_ptitle = num.clone()
+            if carrier.len() > 0u64 { mut_ptitle = "${num} · ${carrier}" }
+            items.push(Item { id: parcel_id, title: mut_ptitle, body: "Tracking added", link: link.clone() })
+        }
+    }
+    items
+}
+
+fn clone_t17_event(ev: T17Event) -> T17Event {
+    T17Event {
+        time_iso: ev.time_iso.clone(), time_utc: ev.time_utc.clone(), description: ev.description.clone(),
+        location: ev.location.clone(), sub_status: ev.sub_status.clone(), raw_date: ev.raw_date.clone(),
+        raw_time: ev.raw_time.clone(), provider: ev.provider.clone(),
+    }
+}
+
 pub fn fetch_source(s: Source, now_ns: i64) -> Vec<Item> needs { http.Client, std.sys.Process } fails { Err } {
     match s.type {
         "json" => fetch_json_items(s, now_ns)?,
@@ -723,6 +1452,8 @@ pub fn fetch_source(s: Source, now_ns: i64) -> Vec<Item> needs { http.Client, st
         "costco" => fetch_costco(s, now_ns)?,
         "parcel" => fetch_parcel(s, now_ns)?,
         "amazon" => fetch_amazon(s, now_ns)?,
+        "nfvl" => fetch_nfvl(s, now_ns)?,
+        "track17" => fetch_track17(s, now_ns)?,
         _ => fail Err.Server { text: "source type \"${s.type}\" is not implemented in the Blood build" },
     }
 }

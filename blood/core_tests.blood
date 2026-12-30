@@ -88,3 +88,16 @@ test "settings update applies partial blocks" {
     assert c.check_interval == "30m"
     assert c.llm_model == "m1"
 }
+
+test "nfvl schedule parser reads the fall-2026 row layout" {
+    let page = "<h5 class=\"h5heading\"><strong>Oct 21</strong></h5><table><tr><td>8:15 PM</td><td><a class=\"text-dark\" href=\"stats_1team.cfm?id=1\">Away Team</a></td><td><i class=\"fa fa-tshirt\"></i></td><td><a class=\"text-dark\" href=\"stats_1team.cfm?id=2\">Home Team</a></td><td><i class=\"fa fa-tshirt\"></i></td><td>Gym A</td></tr></table>"
+    let games = parse_nfvl_games(page)
+    assert games.len() == 1
+    let g = games[0]
+    assert g.date == "Oct 21"
+    assert g.away == "Away Team"
+    assert g.home == "Home Team"
+    assert g.status == "8:15 PM"
+    assert g.location == "Gym A"
+    assert g.game_id == 0
+}

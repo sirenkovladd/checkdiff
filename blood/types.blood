@@ -136,6 +136,7 @@ pub struct Data {
     state: State,
     verbose: bool,
     pending: Map<str, bool>,
+    inflight: Map<str, bool>,
 }
 
 pub struct Item {
@@ -203,4 +204,15 @@ pub struct ContentData {
 
 pub fn new_content_data() -> ContentData {
     ContentData { typ: "", single: false, value: "", items: [] }
+}
+
+pub struct CheckOutcome {
+    notify: bool,
+    n: Notification,
+    server: str,
+    topic: str,
+}
+
+pub fn no_outcome() -> CheckOutcome {
+    CheckOutcome { notify: false, n: new_notification(), server: "", topic: "" }
 }

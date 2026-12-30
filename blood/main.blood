@@ -114,7 +114,16 @@ fn parse_cli(args: Vec<str>) -> Cli needs { std.sys.Env } {
     Cli { config_path: cfg, state_path: st, verbose: verbose }
 }
 
-pub fn main() fails { std.sys.IoError, http.RouteConflict } {
+fn serve_app(listener: std.os.Fd, signals: std.sys.SignalWatcher) -> () needs { http.App, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } fails { Err } {
+    http.serve_on_signals(listener, signals, http.ServeOptions {}, |_ms: u64| -> http.TickAction {
+        http.TickAction.Continue
+    }) catch {
+        std.sys.IoError { .. } => fail Err.Server { text: "server I/O error" },
+        _ => fail Err.Server { text: "server routing error" },
+    }
+}
+
+pub fn main() fails { std.sys.IoError } {
     provide {
         std.sys.Host,
         std.tasks.PoolTasks,
@@ -140,6 +149,7 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict } {
             state: st,
             verbose: cli.verbose,
             pending: Map.new<str, bool>(),
+            inflight: Map.new<str, bool>(),
         }
         let shared: std.sync.Shared<std.sync.Mutex<Data>> = std.sync.Shared.new_mutex(data)
         provide { Store.Handle(move shared), Api } {
@@ -148,15 +158,19 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict } {
             let signals = std.sys.Signals.open([.Int, .Term])?
             defer signals.close() ?? ()
             std.sys.Stdio.eprintln("checkdiff-blood listening on ${listen_display}")
-            http.serve_on_signals(
-                listener,
-                signals,
-                http.ServeOptions { tick_ms: Option.Some(250u64) },
-                |_ms: u64| -> http.TickAction {
-                    Store.tick()
-                    http.TickAction.Continue
-                },
-            )?
+            scope {
+                let stop: std.sync.Shared<std.sync.Mutex<bool>> = std.sync.Shared.new_mutex(false)
+                let sched_task: std.tasks.Task<(), std.tasks.NoError> = fork {
+                    scheduler_loop(move stop.share())
+                }
+                let res = try serve_app(listener, signals)
+                std.sync.Shared.with_mutex(stop, { mut f => f = true })
+                let _ = std.tasks.Task.join<(), std.tasks.NoError>(move sched_task)
+                std.sync.Shared.release_mutex(move stop)
+                if res is .Err(e) {
+                    std.sys.Stdio.eprintln("checkdiff: ${err_text(e)}")
+                }
+            }
         }
     }
 }

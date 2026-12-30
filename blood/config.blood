@@ -233,6 +233,20 @@ pub fn validate_source(s: Source) fails { Err } {
             fail Err.BadRequest { text: "validate: github_file requires owner, repo and path" }
         }
     }
+    if s.type == "nfvl" {
+        if s.league_id == 0 || s.team_id == 0 {
+            fail Err.BadRequest { text: "validate: nfvl requires league_id and team_id" }
+        }
+    }
+    if s.type == "track17" && s.cookies.trim().len() == 0u64 {
+        fail Err.BadRequest { text: "validate: track17 requires cookies (logged-in admin.17track.net Cookie header)" }
+    }
+    if s.type == "amazon" && s.url == "" {
+        fail Err.BadRequest { text: "validate: amazon requires url" }
+    }
+    if s.type == "costco" && s.url == "" {
+        fail Err.BadRequest { text: "validate: costco requires url" }
+    }
 }
 
 pub fn apply_source_defaults(mut s: Source) {

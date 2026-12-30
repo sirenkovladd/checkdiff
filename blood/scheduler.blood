@@ -1,0 +1,27 @@
+namespace checkdiff
+
+/// Background scheduler task: dispatches due source checks to PoolTasks
+/// workers so slow checks never run on the HTTP server thread.
+pub fn scheduler_loop(move stop: std.sync.Shared<std.sync.Mutex<bool>>) needs { Store, std.tasks.Tasks } {
+    loop {
+        let count = Store.due_count()
+        if count > 0u64 {
+            scope {
+                let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+                for _ in 0..count {
+                    let t: std.tasks.Task<(), std.tasks.NoError> = fork {
+                        Store.run_one_due()
+                    }
+                    tasks.push_linear(move t)
+                }
+                Vec.drain_with<std.tasks.Task<(), std.tasks.NoError>>(move tasks, |move t: std.tasks.Task<(), std.tasks.NoError>| {
+                    let _ = std.tasks.Task.join<(), std.tasks.NoError>(move t)
+                })
+            }
+        }
+        let done = std.sync.Shared.with_mutex(stop, { f => f })
+        if done { break }
+        let _ = try std.tasks.sleep(std.time.millis(100))
+    }
+    std.sync.Shared.release_mutex(move stop)
+}

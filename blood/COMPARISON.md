@@ -26,19 +26,23 @@ response; a poller hits `/api/overview` every 20 ms.
 
 | Metric | Go | Blood | Difference |
 | --- | ---: | ---: | ---: |
-| Binary size (macOS arm64) | 12,172,338 B (11.61 MiB) | 2,774,556 B (2.65 MiB) | **−77.2%** (4.4× smaller) |
-| Idle RSS | 19,104 KB | 3,632 KB | **−81.0%** |
-| Peak RSS under API/static load | 28,208 KB | 3,952 KB | **−86.0%** |
-| Startup to first API response | 204.6 ms | 169.0 ms | −17.4% |
-| Ready (all 12 first checks done) | 272.2 ms | 424.8 ms | +56.1% |
-| `/api/overview` throughput (3k req, c=32) | 17,373 req/s | 22,411 req/s | +29.0% |
+| Binary size (macOS arm64) | 12,172,338 B (11.61 MiB) | 2,890,652 B (2.76 MiB) | **−76.3%** (4.2× smaller) |
+| Idle RSS | 19,376 KB | 5,712 KB | **−70.5%** |
+| Peak RSS under API/static load | 28,448 KB | 6,096 KB | **−78.6%** |
+| Startup to first API response | 202.2 ms | 272.8 ms | +34.9% |
+| Ready (all 12 first checks done) | 310.5 ms | 370.8 ms | +19.4% |
+| `/api/overview` throughput (3k req, c=32) | 17,601 req/s | 21,975 req/s | +24.9% |
 | `/api/overview` p95 / p99 | 4 / 5 ms | 2 / 3 ms | lower |
-| `/app.js` throughput (1.5k req, c=32) | 65,096 req/s | 110,278 req/s | +69.4% |
-| Server CPU time (load + 15 s run) | 1.06 s | 0.17 s | **−84.0%** |
-| CPU in scheduler wait | 0.01 s | 0.01 s | ~same (below 10 ms resolution) |
+| `/app.js` throughput (1.5k req, c=32) | 64,516 req/s | 107,074 req/s | +66.0% |
+| Server CPU time (load + 15 s run) | 1.05 s | 0.18 s | **−82.9%** |
+| CPU in scheduler wait | 0.02 s | 0.01 s | lower |
 
 Startup/load numbers vary a few percent between runs on the same
 machine; the memory, size and slow-source gaps were stable across runs.
+After moving the scheduler to a background task with `PoolTasks`
+workers, Blood's memory footprint rose from ~3.6 MB idle to ~5.6 MB
+idle (still ~3.4× smaller than Go), while API latency is unaffected by
+checks.
 
 Local sequential fixture caveat: both implementations made the same
 24 upstream requests in the measured window and completed the second
@@ -48,14 +52,16 @@ scheduled round.
 
 | Metric | Go | Blood |
 | --- | ---: | ---: |
-| Time until all 8 sources baselined | 345.7 ms | **2,142.1 ms** |
-| Max `/api/overview` latency during checks | 1.1 ms | **1,636.7 ms** |
-| Stalls >100 ms | 0 | 1 |
+| Time until all 8 sources baselined | 317.3 ms | 326.6 ms |
+| Max `/api/overview` latency during checks | 1.6 ms | 3.2 ms |
+| Stalls >100 ms | 0 | 0 |
 
-This is the main architectural regression: Blood's scheduler runs
-synchronously in the HTTP server's `on_tick`, so slow sources stall
-API requests and no checks overlap. Go's per-source goroutines hide
-the 200 ms upstream latency.
+After the scheduler fix, Blood dispatches due sources concurrently on
+`PoolTasks` workers and the HTTP server is no longer blocked: the
+slow-source startup time dropped from ~2.1 s to ~0.33 s (within 3% of
+Go) and peak API latency during checks dropped from ~1.6 s to ~3 ms.
+The task pool is bounded by CPU worker width, so a batch larger than
+the pool queues; Go's goroutines are unbounded for I/O.
 
 ## Functional parity
 
@@ -69,26 +75,32 @@ the 200 ms upstream latency.
 | `json`, `json_value`, `html`, `github_file`, `github_trending`, `costco`, `parcel` | yes | yes (small HTML parser) |
 | `amazon` | full parser + bot interstitial | simplified availability/aria-label only |
 | `page_llm` | LLM summarizer + fallback | fallback only (no LLM call) |
-| `nfvl` | yes | **not implemented** |
-| `track17` | yes | **not implemented** |
-| Concurrent per-source scheduling | goroutine per source | **single-threaded, blocks HTTP** |
+| `nfvl` | yes | yes (table/form parser) |
+| `track17` | yes | yes (cookie-auth list + detail APIs; fallback to list row) |
+| Concurrent source checking | goroutine per source | background task + `PoolTasks` `scope`/`fork` per due source |
+| Background checks keep HTTP responsive | yes | yes |
 | Config file watcher / hot reload | fsnotify | restart only |
 | Runtime `web.listen` change | restarts server | ignored until restart |
 | First-run config generation | yes | no |
-| Tests | 344 Go tests | 6 Blood tests + browser integration script |
+| Tests | 344 Go tests | 7 Blood tests + browser integration script |
 
 ## Verdict
 
 The Blood rewrite is **substantially smaller, lighter and faster on
 local HTTP workloads**, and it passes the browser integration flow
 (login, overview rendering, content modal, edit, pause/resume, add,
-delete/undo, settings, run trigger). However it is **not a drop-in
-replacement yet**: the synchronous scheduler causes 1.6 s API stalls
-with 200 ms sources and makes checks serial; `nfvl`/`track17` and LLM
-summarization are missing; hot reload and Linux cross-build are absent.
-It should stay on `blood-rewrite` until those are addressed and tested
-against the real deployment (especially the unresolved Linux build and
-Blood's pre-alpha TLS/audited caveats).
+delete/undo, settings, run trigger). The scheduler now uses Blood's
+structured tasks (`scope`/`fork` on `PoolTasks`) like a bounded
+goroutine pool, so HTTP stays responsive and slow sources check in
+parallel. All 11 source types now have implementations (`page_llm`
+still uses the static fallback without an LLM call; `amazon` is
+simplified). Remaining gaps before merging: no config file watcher /
+hot reload, `web.listen` changes require a restart, no first-run
+config generation, no LLM summarizer, and Linux cross-compilation was
+not available on this host. It should stay on `blood-rewrite` until
+those are addressed and it is tested against the real deployment
+(especially the unresolved Linux build and Blood's pre-alpha TLS/crypto
+caveats).
 
 ## Reproduce
 

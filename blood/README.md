@@ -41,14 +41,19 @@ python3 blood/gen_assets.py
 
 ## Known gaps / differences from Go
 
-- **Concurrency:** the scheduler runs inside the HTTP server's
-  `on_tick` callback. A check blocks HTTP requests and other checks
-  while it runs. The Go daemon has one goroutine per source.
-- **Unsupported source types:** `nfvl` and `track17` validate and
-  persist but fail at fetch time with `source type not implemented`.
+- **Concurrency model:** a background scheduler task sleeps until a
+  source is due, then forks one Blood task per due source on
+  `PoolTasks` worker threads (via `scope`/`fork` and `std.tasks`), so
+  checks run in parallel and HTTP stays responsive. Unlike Go's one
+  goroutine per source, checks run in batches bounded by `PoolTasks`
+  width and the dispatcher waits for its batch before taking the next
+  round.
 - **`page_llm`** has no LLM summarizer; it always sends the truncated
-  old → new fallback. Amazon does not implement the interstitial
-  bot-check handshake or the detailed milestone parser.
+  old → new fallback. `amazon` is simplified (availability/aria-label
+  extraction; no interstitial bot-check handshake or detailed
+  milestone parser). `track17` detail-endpoint failures fall back to
+  the list row; event sorting is not implemented.
+
 - **Config hot reload:** edits made through the API take effect
   immediately, but manual changes to `config.toml` while running are
   not watched (Go uses fsnotify). Changing `web.listen` via settings

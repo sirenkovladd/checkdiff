@@ -208,6 +208,66 @@ fn format_parcel(s: Source, added: Vec<Item>, removed: Vec<Item>) -> Notificatio
     }
 }
 
+
+fn format_nfvl(s: Source, added: Vec<Item>, removed: Vec<Item>) -> Notification {
+    let canonical = "https://www.nfvl.ca/leagues/schedules.cfm?clientid=${s.client_id}&leagueID=${s.league_id}&schedType=main&printPage=0"
+    let click = if added.len() > 0u64 && added[0].link.len() > 0u64 {
+        added[0].link.clone()
+    } else if s.link.trim().len() > 0u64 {
+        s.link.trim().clone()
+    } else if s.url.trim().len() > 0u64 {
+        s.url.trim().clone()
+    } else { canonical }
+    format_list_diff(s, added, removed, click)
+}
+
+fn format_track17(s: Source, added: Vec<Item>, removed: Vec<Item>) -> Notification {
+    let _ = removed
+    if added.len() == 0u64 { return new_notification() }
+    let mut_lead = clone_item(added[0])
+    for it in added {
+        if it.id.contains(":event|") {
+            mut_lead = clone_item(it)
+            break
+        }
+    }
+    let mut_title = "📦 ${mut_lead.title}"
+    if mut_title.len() > 110u64 {
+        let end = mut_title.floor_char_boundary(110u64)
+        let cut = std.text.with_capacity(end + 4u64)
+        cut.push(mut_title[0u64..end])
+        cut.push("…")
+        mut_title = cut
+    }
+    let priority = if added.len() > 3u64 { "high" } else { "default" }
+    let out = std.bytes.Bytes.new()
+    out.push_str("17TRACK — ${added.len()} update(s)\n\nNew:\n")
+    for it in added {
+        out.push_str("  • ${it.title}\n")
+    }
+    let click = if mut_lead.link.len() > 0u64 {
+        mut_lead.link.clone()
+    } else {
+        let mut_c = ""
+        for it in added {
+            if it.link.len() > 0u64 { mut_c = it.link.clone(); break }
+        }
+        if mut_c.len() == 0u64 { mut_c = s.link.trim().clone() }
+        if mut_c.len() == 0u64 { mut_c = s.url.trim().clone() }
+        mut_c
+    }
+    if !s.hide_source && click.len() > 0u64 {
+        out.push_str("\n${click}\n")
+    }
+    Notification {
+        title: mut_title,
+        body: out.to_str() ?? "",
+        priority: priority,
+        tags: "package",
+        click: click,
+    }
+}
+
 pub fn format_source(s: Source, added: Vec<Item>, removed: Vec<Item>) -> Notification {
     if s.type == "json_value" {
         let click = if s.link.len() > 0u64 { s.link.clone() } else { s.url.clone() }
@@ -218,6 +278,12 @@ pub fn format_source(s: Source, added: Vec<Item>, removed: Vec<Item>) -> Notific
     }
     if s.type == "parcel" {
         return format_parcel(s, added, removed)
+    }
+    if s.type == "nfvl" {
+        return format_nfvl(s, added, removed)
+    }
+    if s.type == "track17" {
+        return format_track17(s, added, removed)
     }
     if s.type == "page_llm" {
         let click = if s.link.len() > 0u64 { s.link.clone() } else { s.url.clone() }

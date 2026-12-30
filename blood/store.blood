@@ -13,7 +13,8 @@ pub service Store {
     fn api_trigger_run(id: str) -> () fails { Err }
     fn api_update_settings(body: str) -> str fails { Err }
     fn api_rotate_token() -> str fails { Err }
-    fn tick() -> ()
+    fn due_count() -> u64
+    fn run_one_due() -> ()
 }
 
 fn save_config_file(path: str, cfg: Config) needs { std.sys.Fs } fails { Err } {
@@ -131,53 +132,43 @@ fn build_content_json(src: Source, cd: ContentData) -> str needs { std.sys.Proce
     out.to_str() ?? "{}"
 }
 
-fn notify_error(src: Source, cfg: Config, msg: str) needs { http.Client } {
+fn make_error_outcome(d: Data, s: Source, msg: str) -> CheckOutcome {
     let n = new_notification()
-    n.title = "⚠️ ${src.name}: check failed"
-    n.body = "Check failed for ${src.name}\n\nError: ${msg}\n\nSource: ${src.url}\n"
+    n.title = "⚠️ ${s.name}: check failed"
+    n.body = "Check failed for ${s.name}\n\nError: ${msg}\n\nSource: ${s.url}\n"
     n.priority = "high"
     n.tags = "warning"
-    n.click = if src.link.len() > 0u64 { src.link.clone() } else { src.url.clone() }
-    let topic = source_resolved_topic(src, cfg.ntfy_topic)
-    let _ = try publish_notification(cfg.ntfy_server, topic, n)
+    n.click = if s.link.len() > 0u64 { s.link.clone() } else { s.url.clone() }
+    let topic = source_resolved_topic(s, d.config.ntfy_topic)
+    CheckOutcome { notify: true, n: n, server: d.config.ntfy_server.clone(), topic: topic }
 }
 
-fn run_source_check(mut d: Data, s: Source, now_ns: i64, now_str: str) needs { http.Client, std.sys.Process, std.sys.Fs } {
-    let interval = source_resolved_interval(s, d.config.check_interval)
-    let next_run = match try next_run_after(interval, now_ns) {
-        .Ok(v) => v,
-        .Err(e) => {
-            let msg = err_text(e)
-            let prev = match d.state.sources.get_view(s.id) {
-                .Some(ss) => ss.last_error.clone(),
-                .None => "",
-            }
-            record_error(mut d.state, s.id, now_str.clone(), "", msg.clone())
-            let _ = try save_state_file(d.state_path, d.state)
-            if msg != prev { notify_error(s, d.config, msg) }
-            return
-        },
+fn publish_outcome(o: CheckOutcome) needs { http.Client } {
+    if o.notify && (o.n.title.len() > 0u64 || o.n.body.len() > 0u64) {
+        let _ = try publish_notification(o.server, o.topic, o.n)
     }
-    let fetched = try fetch_source(clone_source(s), now_ns)
-    let items = match fetched {
-        .Ok(v) => v,
-        .Err(e) => {
-            let msg = err_text(e)
-            let prev = match d.state.sources.get_view(s.id) {
-                .Some(ss) => ss.last_error.clone(),
-                .None => "",
-            }
-            record_error(mut d.state, s.id, now_str.clone(), next_run.clone(), msg.clone())
-            let _ = try save_state_file(d.state_path, d.state)
-            if msg != prev { notify_error(s, d.config, msg) }
-            return
-        },
+}
+
+fn apply_fetch_error(mut d: Data, s: Source, msg: str, now_str: str, next_run: str) -> CheckOutcome needs { std.sys.Fs } {
+    let prev = match d.state.sources.get_view(s.id) {
+        .Some(ss) => ss.last_error.clone(),
+        .None => "",
     }
+    record_error(mut d.state, s.id, now_str, next_run, msg.clone())
+    let _ = try save_state_file(d.state_path, d.state)
+    if msg != prev {
+        make_error_outcome(d, s, msg)
+    } else {
+        no_outcome()
+    }
+}
+
+fn apply_fetch_success(mut d: Data, s: Source, items: Vec<Item>, now_str: str, next_run: str) -> CheckOutcome needs { std.sys.Fs } {
     let first_run = d.state.sources.get_view(s.id) is .None
     if first_run {
-        remember(mut d.state, s.id, items, now_str.clone(), next_run.clone(), 0, 0, "")
+        remember(mut d.state, s.id, items, now_str, next_run, 0, 0, "")
         let _ = try save_state_file(d.state_path, d.state)
-        return
+        return no_outcome()
     }
     let added: Vec<Item> = []
     let removed: Vec<Item> = []
@@ -199,9 +190,6 @@ fn run_source_check(mut d: Data, s: Source, now_ns: i64, now_str: str) needs { h
     }
     let na = added.len()
     let nr = removed.len()
-    if s.type == "github_trending" {
-        // The trending fetcher already dedupes across windows; ignore removals.
-    }
     let notify_removed = removed
     if s.type == "github_trending" {
         notify_removed = []
@@ -209,25 +197,59 @@ fn run_source_check(mut d: Data, s: Source, now_ns: i64, now_str: str) needs { h
         notify_removed = []
     }
     if s.ignore_removals && na == 0u64 && nr > 0u64 {
-        remember(mut d.state, s.id, items, now_str.clone(), next_run.clone(), 0, nr, "")
+        remember(mut d.state, s.id, items, now_str, next_run, 0, nr, "")
         let _ = try save_state_file(d.state_path, d.state)
-        return
+        return no_outcome()
     }
     if na == 0u64 && nr == 0u64 {
-        remember(mut d.state, s.id, items, now_str.clone(), next_run.clone(), 0, 0, "")
+        remember(mut d.state, s.id, items, now_str, next_run, 0, 0, "")
         let _ = try save_state_file(d.state_path, d.state)
-        return
+        return no_outcome()
     }
     let n = format_source(s, added, notify_removed)
-    remember(mut d.state, s.id, items, now_str.clone(), next_run.clone(), na, nr, "")
+    remember(mut d.state, s.id, items, now_str, next_run, na, nr, "")
     let _ = try save_state_file(d.state_path, d.state)
-    if n.title.len() > 0u64 || n.body.len() > 0u64 {
-        let topic = source_resolved_topic(s, d.config.ntfy_topic)
-        let _ = try publish_notification(d.config.ntfy_server, topic, n)
+    let topic = source_resolved_topic(s, d.config.ntfy_topic)
+    CheckOutcome { notify: true, n: n, server: d.config.ntfy_server.clone(), topic: topic }
+}
+
+fn run_check_body(shared: std.sync.Shared<std.sync.Mutex<Data>>, s: Source) needs { std.sys.Fs, std.sys.Clock, http.Client, std.sys.Process } {
+    let now_ns = std.time.wall_ns()
+    let now_ts = std.sys.Clock.wall()
+    let now_str = std.time.format_rfc3339(now_ts)
+    let global_iv = std.sync.Shared.with_mutex(shared, { d => d.config.check_interval.clone() })
+    let interval = source_resolved_interval(s, global_iv)
+    let next_run = match try next_run_after(interval, now_ns) {
+        .Ok(v) => v,
+        .Err(e) => {
+            let msg = err_text(e)
+            let out = std.sync.Shared.with_mutex(shared, { mut d => apply_fetch_error(mut d, s, msg, now_str, "") })
+            publish_outcome(out)
+            return
+        },
+    }
+    let fetched = try fetch_source(clone_source(s), now_ns)
+    match fetched {
+        .Ok(items) => {
+            let out = std.sync.Shared.with_mutex(shared, { mut d => apply_fetch_success(mut d, s, items, now_str, next_run) })
+            publish_outcome(out)
+        },
+        .Err(e) => {
+            let msg = err_text(e)
+            let out = std.sync.Shared.with_mutex(shared, { mut d => apply_fetch_error(mut d, s, msg, now_str, next_run) })
+            publish_outcome(out)
+        },
     }
 }
 
-fn is_due(d: Data, s: Source, now_ts: std.time.Timestamp) -> bool {
+fn run_check_shared(shared: std.sync.Shared<std.sync.Mutex<Data>>, s: Source) needs { std.sys.Fs, std.sys.Clock, http.Client, std.sys.Process } {
+    let sid = s.id.clone()
+    run_check_body(shared, s)
+    std.sync.Shared.with_mutex(shared, { mut d => { let _ = d.inflight.remove(sid) } })
+}
+
+fn is_source_due(d: Data, s: Source, now_ts: std.time.Timestamp) -> bool {
+    if d.inflight.contains(s.id) { return false }
     if d.pending.contains(s.id) { return true }
     match d.state.sources.get_view(s.id) {
         .None => true,
@@ -241,19 +263,26 @@ fn is_due(d: Data, s: Source, now_ts: std.time.Timestamp) -> bool {
     }
 }
 
-fn run_due(mut d: Data) needs { http.Client, std.sys.Process, std.sys.Fs, std.sys.Clock } {
-    let now_ns = std.time.wall_ns()
-    let now_ts = std.sys.Clock.wall()
-    let now_str = std.time.format_rfc3339(now_ts)
+fn locked_due_count(d: Data, now_ts: std.time.Timestamp) -> u64 {
+    let count: u64 = 0
+    for s in d.config.sources {
+        if s.enabled && is_source_due(d, s, now_ts) { count += 1 }
+    }
+    count
+}
+
+fn locked_claim_due(mut d: Data, now_ts: std.time.Timestamp) -> Option<Source> {
     let i: u64 = 0
     while i < d.config.sources.len() {
         let s = clone_source(d.config.sources[i])
-        if s.enabled && is_due(d, s, now_ts) {
+        if s.enabled && is_source_due(d, s, now_ts) {
             if d.pending.contains(s.id) { let _ = d.pending.remove(s.id.clone()) }
-            run_source_check(mut d, s, now_ns, now_str)
+            d.inflight.insert(s.id.clone(), true)
+            return Option.Some(s)
         }
-        i += 1
+        i += 1u64
     }
+    Option.None
 }
 
 layer Store.Handle(move shared: std.sync.Shared<std.sync.Mutex<Data>>): Store needs { std.sys.Fs, std.sys.Clock, http.Client, std.sys.Process, std.sys.Random } {
@@ -370,7 +399,17 @@ layer Store.Handle(move shared: std.sync.Shared<std.sync.Mutex<Data>>): Store ne
         }})
     }
 
-    fn tick() -> () {
-        std.sync.Shared.with_mutex(shared, { mut d => run_due(mut d) })
+    fn due_count() -> u64 {
+        let now_ts = std.sys.Clock.wall()
+        std.sync.Shared.with_mutex(shared, { d => locked_due_count(d, now_ts) })
+    }
+
+    fn run_one_due() -> () {
+        let now_ts = std.sys.Clock.wall()
+        let claimed = std.sync.Shared.with_mutex(shared, { mut d => locked_claim_due(mut d, now_ts) })
+        match claimed {
+            .Some(s) => run_check_shared(shared, s),
+            .None => {},
+        }
     }
 }

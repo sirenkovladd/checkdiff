@@ -99,6 +99,42 @@ fn classes_match(attrs: str, wanted: Vec<str>) -> bool {
     }
 }
 
+
+pub fn html_attr(attrs: str, want: str) -> str {
+    let n = attrs.len()
+    let bs: [u8] = attrs
+    let i: u64 = 0
+    while i < n {
+        while i < n && (is_space_byte(bs[i]) || bs[i] == '/') { i += 1 }
+        if i >= n { break }
+        let name_start = i
+        while i < n && !is_space_byte(bs[i]) && bs[i] != '=' && bs[i] != '/' { i += 1 }
+        let name = lower_html_owned(attrs[name_start..i])
+        while i < n && is_space_byte(bs[i]) { i += 1 }
+        if i < n && bs[i] == '=' {
+            i += 1
+            while i < n && is_space_byte(bs[i]) { i += 1 }
+            if i < n && (bs[i] == '"' || bs[i] == '\'') {
+                let quote = bs[i]
+                i += 1
+                let val_start = i
+                while i < n && bs[i] != quote { i += 1 }
+                let val = attrs[val_start..i]
+                if i < n { i += 1 }
+                if name == want { return val.clone() }
+            } else {
+                let val_start = i
+                while i < n && !is_space_byte(bs[i]) { i += 1 }
+                let val = attrs[val_start..i]
+                if name == want { return val.clone() }
+            }
+        } else {
+            if name == want { return "" }
+        }
+    }
+    ""
+}
+
 pub fn decode_entities(s: str) -> str {
     let out = s.clone()
     out = out.replace("&lt;", "<")
