@@ -19,14 +19,13 @@ only for `github_file` sources.
 ```sh
 export PATH="$HOME/.local/blood:$PATH"
 
-# Native build for this machine (or use make build)
-(cd src && blood build --release -o ../bin/checkdiff)
+# Native optimized build for this machine (or use make build)
+make build
 
 # Check, test, lint
-cd src
-blood check
-blood test
-blood lint
+make check
+make test
+make lint
 
 # First run: auto-generates ~/.config/checkdiff/config.toml with a
 # random token and prints it. Paste it into the web UI sign-in form.
@@ -35,8 +34,10 @@ blood lint
 ```
 
 A native release binary must be built on the target OS; `make build`
-builds for the host, while `make linux` (or `scripts/build-linux.sh bin/checkdiff`) produces the
-static Linux x86-64 binary used in production.
+builds for the host, while `make linux` (or `scripts/build-linux.sh
+bin/checkdiff`) produces the static Linux x86-64 binary used in
+production. Both use Blood's `--opt s --lto full` release flags (small
+binary without slowing the hot API path).
 
 CLI flags: `-config PATH`, `-state PATH`, `-gh PATH` (explicit `gh`
 binary for `github_file`), `-v` (fetch/result/error logs). Both
@@ -282,9 +283,14 @@ Edit `web/*` and run `python3 scripts/gen_assets.py` to regenerate
 - **Hot reload.** Config polling every 1s handles source/settings
   changes and `web.listen` rebind (graceful drain up to 500ms) without
   a restart.
-- **State.** On-disk JSON v2 (flat per-source fields), v1 migration,
-  legacy `txt:` html IDs dropped, startup and reload orphan pruning,
-  trending seen-cache with sliding TTL.
+- **State.** On-disk compact JSON v2 (flat per-source fields), v1
+  migration, legacy `txt:` html IDs dropped, startup and reload orphan
+  pruning, trending seen-cache with sliding TTL.
+- **Networking and polling.** HTTP fetches use `Client.Reactor` with
+  keep-alive pooling (multiple requests to one origin reuse a
+  connection); the config watcher stats the file instead of
+  re-reading/hashing it every second; scheduler ticks at 250 ms and the
+  server's rebind check at 1 s to cut idle wakeups.
 - **No retries/backoff for failed fetches.** The next scheduled tick
   tries again; identical errors are deduplicated for notifications.
 - **Known caveats.** Blood 0.0.27 is pre-alpha with unaudited TLS/crypto;

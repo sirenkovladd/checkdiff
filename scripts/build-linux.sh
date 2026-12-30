@@ -65,6 +65,6 @@ WRAP
 chmod +x "$wrapper"
 
 cd "$ROOT/src"
-BLOOD_CC="$wrapper" "$blood_bin" build --release --target linux-x64 -o "$out"
+BLOOD_CC="$wrapper" "$blood_bin" build --release --opt s --lto full --target linux-x64 -o "$out"
 echo "built $out:"
 file "$out"

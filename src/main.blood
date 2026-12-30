@@ -101,16 +101,19 @@ fn ensure_config_for_daemon(path: str) -> () needs { std.sys.Fs, std.sys.Random,
     std.sys.Stdio.eprintln("==========================================================")
 }
 
-fn load_config_file(path: str) -> (Config, str) needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { Err } {
+fn load_config_file(path: str) -> (Config, i64, u64) needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { Err } {
     ensure_config_for_daemon(path.clone())?
+    let stat = match try std.sys.Fs.stat(path) {
+        .Ok(v) => v,
+        .Err(_) => fail Err.Server { text: "stat config ${path}: failed" },
+    }
     let bytes = match try std.sys.Fs.read(path) {
         .Ok(b) => b,
         .Err(_) => fail Err.Server { text: "read config ${path}: failed" },
     }
     let text = std.text.from_utf8_lossy(bytes)
-    let digest = sha256_hex_str(text.clone())
     let cfg = parse_config(text)?
-    (cfg, digest)
+    (cfg, stat.modified.ns, stat.len)
 }
 
 fn load_state_file(path: str) -> State needs { std.sys.Fs } {
@@ -224,7 +227,7 @@ fn parse_cli(args: Vec<str>) -> Cli needs { std.sys.Env } {
 }
 
 fn serve_app(listener: std.os.Fd, signals: std.sys.SignalWatcher) -> bool needs { http.App, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, Store } fails { Err } {
-    http.serve_on_signals(listener, signals, http.ServeOptions { tick_ms: .Some(200u64), drain_ms: 500u64 }, |_ms: u64| -> http.TickAction {
+    http.serve_on_signals(listener, signals, http.ServeOptions { tick_ms: .Some(1000u64), drain_ms: 500u64 }, |_ms: u64| -> http.TickAction {
         if Store.listen_restart_pending() { http.TickAction.Stop } else { http.TickAction.Continue }
     }) catch {
         std.sys.IoError { .. } => fail Err.Server { text: "server I/O error" },
@@ -239,7 +242,7 @@ pub fn main() fails { std.sys.IoError } {
         std.tasks.PoolTasks,
         http.DnsLookup,
         tls.Unaudited,
-        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true })
+        http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true })
     } {
         let cli = parse_cli(std.os.args())
         let loaded = match try load_config_file(cli.config_path.clone()) {
@@ -249,7 +252,7 @@ pub fn main() fails { std.sys.IoError } {
                 return
             },
         }
-        let (cfg, config_digest) = loaded
+        let (cfg, config_mtime_ns, config_size) = loaded
         let st = load_state_file(cli.state_path.clone())
         let mut_loaded_state = st
         let valid_ids: Vec<str> = []
@@ -265,7 +268,8 @@ pub fn main() fails { std.sys.IoError } {
             pending: Map.new<str, bool>(),
             inflight: Map.new<str, bool>(),
             env_vars: std.sys.Env.vars(),
-            config_digest: config_digest,
+            config_mtime_ns: config_mtime_ns,
+            config_size: config_size,
             gh_path: cli.gh_path,
             listen_restart: false,
         }

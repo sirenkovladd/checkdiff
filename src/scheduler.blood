@@ -22,10 +22,10 @@ pub fn scheduler_loop(move stop: std.sync.Shared<std.sync.Mutex<bool>>) needs { 
             Store.flush_state()
         }
         tick += 1u64
-        if tick % 10u64 == 0u64 { Store.reload_if_changed() }
+        if tick % 4u64 == 0u64 { Store.reload_if_changed() }
         let done = std.sync.Shared.with_mutex(stop, { f => f })
         if done { break }
-        let _ = try std.tasks.sleep(std.time.millis(100))
+        let _ = try std.tasks.sleep(std.time.millis(250))
     }
     std.sync.Shared.release_mutex(move stop)
 }

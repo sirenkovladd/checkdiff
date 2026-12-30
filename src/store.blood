@@ -32,7 +32,7 @@ fn save_config_file(path: str, cfg: Config) needs { std.sys.Fs } fails { Err } {
 }
 
 fn save_state_file(path: str, st: State) needs { std.sys.Fs } fails { Err } {
-    let text = state_json_pretty(st)
+    let text = state_json(st)
     match try std.sys.Fs.write_atomic(path, std.bytes.of_str(text)) {
         .Ok(_) => {},
         .Err(_) => fail Err.Server { text: "write state failed" },
@@ -383,25 +383,25 @@ fn locked_claim_due(mut d: Data, now_ts: std.time.Timestamp) -> Option<Source> {
     Option.None
 }
 
-fn sha256_hex_str(s: str) -> str {
-    let digest = std.crypto.sha256(std.bytes.of_str(s))
-    std.enc.hex_str(digest)
-}
-
 fn config_file_changed(shared: std.sync.Shared<std.sync.Mutex<Data>>) -> () needs { std.sys.Fs } {
     let path = std.sync.Shared.with_mutex(shared, { d => d.config_path.clone() })
+    let stat = match try std.sys.Fs.stat(path.clone()) {
+        .Ok(v) => v,
+        .Err(_) => return,
+    }
+    let mtime_ns = stat.modified.ns
+    let size = stat.len
+    let same = std.sync.Shared.with_mutex(shared, { d => d.config_mtime_ns == mtime_ns && d.config_size == size })
+    if same { return }
     let bytes = match try std.sys.Fs.read(path) {
         .Ok(b) => b,
         .Err(_) => return,
     }
     let text = bytes_text(bytes)
-    let digest = sha256_hex_str(text.clone())
-    let same = std.sync.Shared.with_mutex(shared, { d => d.config_digest == digest })
-    if same { return }
     let parsed = match try parse_config(text) {
         .Ok(c) => c,
         .Err(_) => {
-            std.sync.Shared.with_mutex(shared, { mut d => { d.config_digest = digest } })
+            std.sync.Shared.with_mutex(shared, { mut d => { d.config_mtime_ns = mtime_ns; d.config_size = size } })
             return
         },
     }
@@ -413,7 +413,7 @@ fn config_file_changed(shared: std.sync.Shared<std.sync.Mutex<Data>>) -> () need
         }
     }
     if !valid {
-        std.sync.Shared.with_mutex(shared, { mut d => { d.config_digest = digest } })
+        std.sync.Shared.with_mutex(shared, { mut d => { d.config_mtime_ns = mtime_ns; d.config_size = size } })
         return
     }
     std.sync.Shared.with_mutex(shared, { mut d => {
@@ -428,7 +428,8 @@ fn config_file_changed(shared: std.sync.Shared<std.sync.Mutex<Data>>) -> () need
         d.config = parsed
         if d.config.web_listen != old_listen { d.listen_restart = true }
         for id in stale { let _ = d.pending.remove(id.clone()); let _ = d.inflight.remove(id) }
-        d.config_digest = digest
+        d.config_mtime_ns = mtime_ns
+        d.config_size = size
     } })
 }
 

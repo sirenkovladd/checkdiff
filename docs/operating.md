@@ -103,7 +103,7 @@ scripts/checkdiff-api create /tmp/src.json
 The `id` is the lookup key — a stable, URL-safe slug. The daemon
 rejects duplicates with 400. The in-memory config is updated
 immediately; the scheduler picks up the source on its next tick
-(≤100 ms).
+(≤250 ms).
 
 ## Updating a source
 
@@ -143,7 +143,7 @@ on config reload/startup for orphan state entries).
 
 `POST /api/sources/<id>/run` → 202 for an enabled source. It sets a
 pending flag; the background scheduler dispatches the check on its
-next tick (≤100 ms). A request while a check is in flight is coalesced
+next tick (≤250 ms). A request while a check is in flight is coalesced
 silently. The source must exist in the current in-memory config
 (create/update applies immediately).
 
@@ -161,7 +161,7 @@ curl -sS -X PUT -H "Authorization: Bearer $TOKEN" \
 ```
 
 `web.token` applies immediately. `web.listen` changes trigger a
-graceful drain and rebind of the HTTP listener (≤0.2 s tick + 0.5 s
+graceful drain and rebind of the HTTP listener (≤1 s tick + 0.5 s
 drain). Omitting `web.token` leaves it unchanged; setting it to `""`
 makes subsequent API requests return 401 (the listener stays bound;
 restore a non-empty token to regain access).

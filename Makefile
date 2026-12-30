@@ -22,7 +22,7 @@ STATE     := $(HOME)/.local/share/checkdiff/state.json
 
 build:
 	@mkdir -p $(BIN_DIR)
-	cd $(SRC_DIR) && "$(BLOOD)" build --release -o "$(BINARY)"
+	cd $(SRC_DIR) && "$(BLOOD)" build --release --opt s --lto full -o "$(BINARY)"
 	@echo "built $(BINARY)"
 
 linux:

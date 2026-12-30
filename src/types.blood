@@ -138,7 +138,8 @@ pub struct Data {
     pending: Map<str, bool>,
     inflight: Map<str, bool>,
     env_vars: Vec<(str, str)>,
-    config_digest: str,
+    config_mtime_ns: i64,
+    config_size: u64,
     gh_path: str,
     listen_restart: bool,
 }

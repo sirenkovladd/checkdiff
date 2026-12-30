@@ -60,7 +60,7 @@ test "state serializes and restores" {
     let st = new_state()
     let items: Vec<Item> = [Item { id: "a", title: "A", body: "", link: "" }, Item { id: "b", title: "B", body: "", link: "" }]
     remember(mut st, "src", items, "2026-01-02T03:04:05Z", "2026-01-02T04:04:05Z", 2, 0, "")
-    let text = state_json_pretty(st)
+    let text = state_json(st)
     let st2 = parse_state(text)?
     assert st2.sources.len() == 1
     assert st2.sources.contains("src")
