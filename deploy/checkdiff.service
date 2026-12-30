@@ -12,11 +12,10 @@ Wants=network-online.target
 [Service]
 Type=simple
 # %h expands to the user's home directory in the user systemd
-# instance. -config/-state default to the user's
-# ~/.config/checkdiff/config.toml and ~/.local/share/checkdiff/
-# state.json, so they could be omitted; spelling them out
-# matches what the README documents.
-ExecStart=%h/bin/checkdiff -config %h/.config/checkdiff/config.toml -state %h/.local/share/checkdiff/state.json -v
+# instance. -config/-state default to ~/.config/checkdiff/config.bin
+# and ~/.local/share/checkdiff/state.bin; legacy config.toml /
+# state.json files are imported automatically on first start.
+ExecStart=%h/bin/checkdiff -config %h/.config/checkdiff/config.bin -state %h/.local/share/checkdiff/state.bin -v
 WorkingDirectory=%h
 # Blood's PoolTasks worker pool defaults to CPU count (1 on this host).
 # Checkdiff is I/O-bound; widen the pool so due sources check concurrently.
@@ -30,7 +29,7 @@ RestartSec=5
 # makes everything outside the user's home read-only as a
 # defence-in-depth measure. We don't set ProtectHome=read-only
 # because the daemon needs to write to
-# ~/.local/share/checkdiff/state.json.
+# ~/.local/share/checkdiff/state.bin.
 ProtectSystem=strict
 PrivateTmp=true
 

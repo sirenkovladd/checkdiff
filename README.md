@@ -27,10 +27,12 @@ make check
 make test
 make lint
 
-# First run: auto-generates ~/.config/checkdiff/config.toml with a
+# First run: auto-generates ~/.config/checkdiff/config.bin with a
 # random token and prints it. Paste it into the web UI sign-in form.
-../bin/checkdiff -config ~/.config/checkdiff/config.toml \
-  -state ~/.local/share/checkdiff/state.json
+# (Default paths also live in ~/.config/checkdiff/config.bin and
+# ~/.local/share/checkdiff/state.bin; flags are optional.)
+../bin/checkdiff -config ~/.config/checkdiff/config.bin \
+  -state ~/.local/share/checkdiff/state.bin
 ```
 
 A native release binary must be built on the target OS; `make build`
@@ -40,8 +42,9 @@ production. Both use Blood's `--opt s --lto full` release flags (small
 binary without slowing the hot API path).
 
 CLI flags: `-config PATH`, `-state PATH`, `-gh PATH` (explicit `gh`
-binary for `github_file`), `-v` (fetch/result/error logs). Both
-`-flag` and `--flag` forms work.
+binary for `github_file`), `-v` (fetch/result/error logs),
+`-print-token` (print the web token from the config and exit; used by
+`scripts/checkdiff-api`). Both `-flag` and `--flag` forms work.
 
 ## Deploying
 
@@ -65,8 +68,9 @@ operate it with [`scripts/checkdiff-api`](scripts/checkdiff-api); see
 
 ## What it watches
 
-Each entry in `~/.config/checkdiff/config.toml` is a source. All
-sources share the notification path but have type-specific fields.
+Sources are stored in `~/.config/checkdiff/config.bin` and managed
+through the web UI/API. All sources share the notification path but
+have type-specific fields.
 
 | type | what it tracks |
 | --- | --- |
@@ -115,7 +119,7 @@ to open a centered modal with the current value/content and settings.
 The Settings dialog covers ntfy, global interval, web listen address,
 and web token rotation (`POST /api/rotate-token`).
 
-All UI/API changes are written to `config.toml` and hot-reloaded. API
+All UI/API changes are written to `config.bin` and hot-reloaded. API
 endpoints: `GET /api/overview`, `/api/state`, `/api/config`,
 `/api/sources`, `/api/sources/{id}/content`; `POST /api/sources`,
 `PUT /api/sources/{id}`, `DELETE /api/sources/{id}`,
@@ -124,90 +128,71 @@ endpoints: `GET /api/overview`, `/api/state`, `/api/config`,
 /api/sources/{id}`; use `/api/sources` (or `scripts/checkdiff-api source
 <id>`).
 
-## Configuration
+## Configuration and storage
 
-`~/.config/checkdiff/config.toml`:
+Runtime data is kept in two separate binary files (compact,
+length-prefixed format with magic + version headers; **not intended
+for hand editing** — use the web UI or JSON API):
 
-```toml
-[ntfy]
-server = "https://ntfy.sh"
-topic  = "my-topic"
+| file | contents |
+| --- | --- |
+| `~/.config/checkdiff/config.bin` | global settings + sources (magic `CDFG`, format v1, mode `0600`) |
+| `~/.local/share/checkdiff/state.bin` | per-source baselines/state (magic `CDST`, format v1) |
 
-[web]
-listen = "127.0.0.1:8080"
-token  = "..."           # empty: HTTP surface stays bound but returns 401
+Legacy `config.toml` / `state.json` files are imported automatically
+on first start if the `.bin` file is missing; the old files are left
+untouched so you can verify and remove them later. `-config`/`-state`
+flags can still point elsewhere (a sibling `.toml`/`.json` is imported
+the same way).
 
-[check]
-check_interval = "1h"    # default for sources without their own interval
+Sources are created/updated with JSON:
 
-# Optional LLM summarizer for page_llm. Keys are never stored here.
-# [llm]
-# provider     = "openai"        # openai, anthropic, or responses
-# server       = "https://opencode.ai/zen/go/v1"
-# model        = "glm-5.3-flash"
-# api_key_env  = "OPENCODE_API_KEY"
-# api_key_file = "/path/to/key"  # raw key or {"api_key":"..."} JSON
-# api_key_path = "opencode-go.key" # dot path into a JSON store
-# max_tokens   = 300
-
-[[sources]]
-id             = "openrouter-models"
-name           = "OpenRouter Models"
-type           = "json"
-url            = "https://openrouter.ai/api/v1/models"
-enabled        = true
-check_interval = "30m"
-topic          = "my-own-channel"  # optional; blank = global topic
-items_path     = "data"
-id_field       = "id"
-title_field    = "name"
-hide_source    = true
-
-[[sources]]
-id             = "amazon-pkg-1"
-name           = "Amazon package 1"
-type           = "amazon"
-url            = "https://www.amazon.ca/gp/your-account/ship-track?itemId=...&orderId=...&shipmentId=..."
-enabled        = true
-check_interval = "30m"
-# cookies = "session-id=...; ubid-acbca=...; at-acbca=..."
-
-[[sources]]
-id             = "costco-ca-leatherman"
-name           = "Costco Canada — Leatherman"
-type           = "costco"
-url            = "https://www.costco.ca/s?keyword=leatherman"
-enabled        = true
-check_interval = "1h"
-
-[[sources]]
-id             = "gh-trending"
-name           = "GitHub trending"
-type           = "github_trending"
-url            = "https://github.com/trending"
-enabled        = true
-check_interval = "0 9 * * *"
-forget_after   = "720h"
-
-# [[sources]]
-# id             = "openprinter"
-# name           = "Openprinter campaign"
-# type           = "page_llm"
-# url            = "https://www.crowdsupply.com/open-tools/openprinter"
-# enabled        = true
-# check_interval = "30m"
-# selector       = "main"
-# prompt         = "Focus on launch status, pricing, dates, and new updates."
+```sh
+# POST /api/sources (or scripts/checkdiff-api create file.json)
+{
+  "id": "openrouter-models",
+  "name": "OpenRouter Models",
+  "type": "json",
+  "url": "https://openrouter.ai/api/v1/models",
+  "enabled": true,
+  "check_interval": "30m",
+  "items_path": "data",
+  "id_field": "id",
+  "title_field": "name",
+  "hide_source": true
+}
 ```
 
-Disable a source with `enabled = false`; remove it by deleting the
-`[[sources]]` block (or use the UI). Manual config edits are picked up
-by a 1-second polling watcher: source/settings changes apply live,
-removed-source state is pruned, and `web.listen` changes gracefully
-drain and rebind the listener. Invalid TOML/source edits are ignored
-and the previous config stays active. State changes flush to disk once
-per scheduler batch and on shutdown (which also updates top-level
+Other examples: `amazon` (`url`, `cookies`, optional `referer`),
+`page_llm` (`url`, `selector` default `main`, `prompt`, `llm_model`),
+`costco` (search URL with `keyword`), `github_trending` (`url`,
+`forget_after`), `track17` (`cookies`), `nfvl` (`league_id`, `team_id`,
+optional `client_id`), `parcel` (`tracking_no`, `server_name`).
+Global settings are updated with `PUT /api/settings`:
+
+```json
+{"ntfy":{"server":"https://ntfy.sh","topic":"my-topic"},
+ "web":{"listen":"127.0.0.1:8080","token":"..."},
+ "check":{"interval":"1h"},
+ "llm":{"provider":"openai","server":"https://opencode.ai/zen/go/v1",
+        "model":"glm-5.3-flash","api_key_env":"OPENCODE_API_KEY",
+        "api_key_file":"/path/to/key","api_key_path":"",
+        "max_tokens":300}}
+```
+
+Disable a source with `enabled: false` in the UI/API; remove it with
+`DELETE /api/sources/<id>` (or the UI). API/UI writes update
+`config.bin`; the 1-second polling watcher stats the file, parses the
+binary config, applies source/settings changes live, prunes removed
+source state, and gracefully drains/rebinds the listener on
+`web.listen` changes. Invalid config updates are ignored and the
+previous config stays active. State flushes to `state.bin` once per
+scheduler batch and on shutdown (which also updates top-level
 `last_run`).
+
+`schema`: source fields live in `src/types.blood`; validation/defaults
+in `src/config.blood`; binary encoding/decoding in `src/binfmt.blood`,
+`src/config.blood`, and `src/state.blood`.
 
 ## Notification behavior
 
@@ -239,8 +224,9 @@ checkdiff/
 │   ├── fetchers.blood        # source fetchers + dispatch
 │   ├── amazon.blood          # Amazon interstitial/milestone/product parsing
 │   ├── llm.blood             # page_llm clients + sentinel detection
-│   ├── state.blood           # state v2, v1 migration, trending TTL
-│   ├── config.blood          # TOML parse/write, defaults, validation
+│   ├── state.blood           # binary state codec, legacy JSON import, v1 migration, trending TTL
+│   ├── config.blood          # config codecs (binary + legacy TOML), defaults, validation
+│   ├── binfmt.blood          # binary reader/writer primitives
 │   ├── types.blood           # shared structs
 │   ├── api.blood             # HTTP routes + static UI serving
 │   ├── serialize.blood       # JSON serializers
@@ -283,9 +269,10 @@ Edit `web/*` and run `python3 scripts/gen_assets.py` to regenerate
 - **Hot reload.** Config polling every 1s handles source/settings
   changes and `web.listen` rebind (graceful drain up to 500ms) without
   a restart.
-- **State.** On-disk compact JSON v2 (flat per-source fields), v1
-  migration, legacy `txt:` html IDs dropped, startup and reload orphan
-  pruning, trending seen-cache with sliding TTL.
+- **Storage.** Separate binary files for config+sources (`config.bin`)
+  and state (`state.bin`); legacy TOML/JSON imported automatically.
+  State includes v1 migration, legacy `txt:` html IDs dropped, startup
+  and reload orphan pruning, and trending seen-cache with sliding TTL.
 - **Networking and polling.** HTTP fetches use `Client.Reactor` with
   keep-alive pooling (multiple requests to one origin reuse a
   connection); the config watcher stats the file instead of

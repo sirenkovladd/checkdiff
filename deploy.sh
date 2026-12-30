@@ -13,7 +13,7 @@ SCP="scp"
 # the SSH user, so ~-prefixed paths expand on the remote to their
 # home (luiscup's deploy.sh uses the same trick).
 REMOTE_BIN='~/bin/checkdiff'
-REMOTE_CONFIG='~/.config/checkdiff/config.toml'
+REMOTE_CONFIG='~/.config/checkdiff/config.bin'
 REMOTE_SERVICE='~/.config/systemd/user/checkdiff.service'
 
 # Local paths. The config is intentionally not deployed from here —
@@ -53,7 +53,7 @@ LOCAL_SERVICE_SHA=$(shasum -a 256 "$LOCAL_SERVICE" | awk '{print $1}')
 # quotes would prevent expansion and '[ -f "~/bin/checkdiff" ]'
 # would always fail because no file is literally named '~'.) This
 # is safe for the paths this script uses — the deploy target paths
-# (~/bin/checkdiff, ~/.config/checkdiff/config.toml) contain no
+# (~/bin/checkdiff, ~/.config/checkdiff/config.bin) contain no
 # spaces. If you ever point this at a path with spaces, quote it
 # here and pre-expand ~ on the remote side instead.
 get_remote_sha() {

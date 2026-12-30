@@ -1,6 +1,6 @@
 namespace checkdiff
 
-test "config round trips through TOML" {
+test "config round trips through binary storage" {
     let text = """
 [ntfy]
 server = "https://ntfy.sh"
@@ -23,16 +23,19 @@ id_field = "id"
 title_field = "name"
 enabled = true
 check_interval = "30m"
+league_id = -42
 """
     let c = parse_config(text)?
     assert c.sources.len() == 1
     assert c.sources[0].id == "s1"
     assert c.ntfy_topic == "t"
     assert c.sources[0].items_path == "data"
-    let out = write_config_toml(c)
-    let c2 = parse_config(out)?
+    let bytes = encode_config_binary(c)
+    assert is_config_binary(bytes)
+    let c2 = decode_config_binary(bytes)?
     assert c2.sources.len() == 1
     assert c2.sources[0].id == "s1"
+    assert c2.sources[0].league_id == -42
     assert c2.web_token == "abc"
 }
 
@@ -56,17 +59,21 @@ test "html selector extracts normalized text" {
     assert lis[0] == "A" && lis[1] == "C"
 }
 
-test "state serializes and restores" {
+test "state serializes and restores (binary + legacy JSON)" {
     let st = new_state()
     let items: Vec<Item> = [Item { id: "a", title: "A", body: "", link: "" }, Item { id: "b", title: "B", body: "", link: "" }]
     remember(mut st, "src", items, "2026-01-02T03:04:05Z", "2026-01-02T04:04:05Z", 2, 0, "")
-    let text = state_json(st)
-    let st2 = parse_state(text)?
+    let packed = encode_state_binary(st)
+    assert is_state_binary(packed)
+    let st2 = decode_state_binary(packed)?
     assert st2.sources.len() == 1
     assert st2.sources.contains("src")
     let ss = st2.sources.get("src")?
     assert ss.items_count == 2 && ss.items.contains("a") && ss.items.contains("b")
     assert ss.last_added == 2
+    let text = "{\"version\":2,\"sources\":{\"src\":{\"items_seen\":{\"a\":true},\"items_count\":1}}}"
+    let legacy = parse_state(text)?
+    assert legacy.sources.len() == 1 && legacy.sources.contains("src")
 }
 
 test "schedules parse durations and cron" {
@@ -190,12 +197,14 @@ test "track17 events sort newest first and keep provider alignment for ties" {
     assert sorted[2].description == "tie" && sorted[2].provider == "P3"
 }
 
-test "first-run config template parses with generated token" {
-    let text = default_config_template("abc123")
-    let c = parse_config(text)?
-    assert c.web_token == "abc123"
-    assert c.web_listen == "127.0.0.1:8080"
-    assert c.check_interval == "1h"
-    assert c.ntfy_topic == "REPLACE_ME"
-    assert c.sources.len() == 0
+test "first-run default config encodes with generated token" {
+    let c = default_config()
+    c.web_token = "abc123"
+    c.ntfy_topic = "REPLACE_ME"
+    let c2 = decode_config_binary(encode_config_binary(c))?
+    assert c2.web_token == "abc123"
+    assert c2.web_listen == "127.0.0.1:8080"
+    assert c2.check_interval == "1h"
+    assert c2.ntfy_topic == "REPLACE_ME"
+    assert c2.sources.len() == 0
 }

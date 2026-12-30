@@ -1,0 +1,113 @@
+namespace checkdiff
+
+pub struct BinReader {
+    data: [u8],
+    pos: u64,
+}
+
+pub fn bin_fail(msg: str) -> Err {
+    Err.Server { text: "binary storage: ${msg}" }
+}
+
+pub fn put_u8(mut out: std.bytes.Bytes, v: u8) {
+    out.push_byte(v)
+}
+
+pub fn put_u32(mut out: std.bytes.Bytes, v: u64) {
+    out.push_u32_le(v.to_u32())
+}
+
+pub fn put_u64(mut out: std.bytes.Bytes, v: u64) {
+    out.push_u64_le(v)
+}
+
+pub fn put_i64(mut out: std.bytes.Bytes, v: i64) {
+    let zz: u64 = if v >= 0 {
+        v.to_u64() << 1u8
+    } else {
+        ((-v).to_u64() << 1u8) - 1u64
+    }
+    out.push_u64_le(zz)
+}
+
+pub fn put_bool(mut out: std.bytes.Bytes, v: bool) {
+    out.push_byte(if v { 1u8 } else { 0u8 })
+}
+
+pub fn put_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_u32_le(s.len().to_u32())
+    out.push_str(s)
+}
+
+pub fn read_u8(mut r: BinReader) -> u8 fails { Err } {
+    if r.pos >= r.data.len() { fail bin_fail("unexpected end of file") }
+    let v = r.data[r.pos]
+    r.pos += 1u64
+    v
+}
+
+pub fn read_bool(mut r: BinReader) -> bool fails { Err } {
+    let v = read_u8(mut r)?
+    if v == 0u8 { false } else if v == 1u8 { true } else { fail bin_fail("invalid bool") }
+}
+
+pub fn read_u32(mut r: BinReader) -> u64 fails { Err } {
+    let b0 = read_u8(mut r)?.to_u64()
+    let b1 = read_u8(mut r)?.to_u64()
+    let b2 = read_u8(mut r)?.to_u64()
+    let b3 = read_u8(mut r)?.to_u64()
+    b0 | (b1 << 8u8) | (b2 << 16u8) | (b3 << 24u8)
+}
+
+pub fn read_u64(mut r: BinReader) -> u64 fails { Err } {
+    let b0 = read_u8(mut r)?.to_u64()
+    let b1 = read_u8(mut r)?.to_u64()
+    let b2 = read_u8(mut r)?.to_u64()
+    let b3 = read_u8(mut r)?.to_u64()
+    let b4 = read_u8(mut r)?.to_u64()
+    let b5 = read_u8(mut r)?.to_u64()
+    let b6 = read_u8(mut r)?.to_u64()
+    let b7 = read_u8(mut r)?.to_u64()
+    b0 | (b1 << 8u8) | (b2 << 16u8) | (b3 << 24u8) |
+        (b4 << 32u8) | (b5 << 40u8) | (b6 << 48u8) | (b7 << 56u8)
+}
+
+pub fn read_i64(mut r: BinReader) -> i64 fails { Err } {
+    let zz = read_u64(mut r)?
+    let mag = zz >> 1u8
+    if (zz & 1u64) != 0u64 {
+        -((mag + 1u64).to_i64())
+    } else {
+        mag.to_i64()
+    }
+}
+
+pub fn read_str(mut r: BinReader) -> str fails { Err } {
+    let len = read_u32(mut r)?
+    if len > 100_000_000u64 { fail bin_fail("string too large") }
+    if r.pos + len > r.data.len() { fail bin_fail("truncated string") }
+    let start = r.pos
+    let end = start + len
+    let view = r.data[start..end]
+    let s = match try std.text.from_utf8_slice(view) {
+        .Ok(v) => v,
+        .Err(_) => fail bin_fail("invalid utf8 string"),
+    }
+    r.pos = end
+    s
+}
+
+pub fn expect_end(r: BinReader) fails { Err } {
+    if r.pos != r.data.len() { fail bin_fail("trailing bytes") }
+}
+
+pub fn starts_with_magic(bytes: [u8], magic: u32) -> bool {
+    if bytes.len() < 4u64 { return false }
+    let v = bytes[0].to_u64() | (bytes[1].to_u64() << 8u8) |
+        (bytes[2].to_u64() << 16u8) | (bytes[3].to_u64() << 24u8)
+    v.to_u32() == magic
+}
+
+pub const CONFIG_MAGIC: u32 = 0x47464443u32
+pub const STATE_MAGIC: u32 = 0x54534443u32
+pub const BINARY_FORMAT_VERSION: u8 = 1u8

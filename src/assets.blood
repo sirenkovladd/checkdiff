@@ -29,7 +29,7 @@ pub const UI_INDEX: str = r########"<!doctype html>
       <span class="brand-name">checkdiff</span>
     </div>
     <h1>Sign in</h1>
-    <p class="hint">Enter the token from your <code>config.toml</code> (<code>[web] token</code>).</p>
+    <p class="hint">Enter the web UI token from the daemon config.</p>
     <form class="login-form" id="login-form" novalidate>
       <label class="field">Token
         <input type="password" id="token-input" placeholder="Token" autocomplete="current-password" autofocus>
@@ -2105,7 +2105,7 @@ async function openSourceModal(id) {
     '<form id="source-form" novalidate>' + sourceFormFieldsHTML(s, isEdit) + "</form>";
   const meta = isEdit
     ? esc(src.type || "—") + " · " + esc(src.id) + " · last run " + esc(st.last_run ? relTime(st.last_run) : "never") + " · " + esc(plural(st.items_count || 0, "item"))
-    : "New entry in config.toml";
+    : "New entry in daemon config";
   const title = isEdit ? esc(src.name || src.id) : "Add source";
   const headerIcon = isEdit ? typeIconBig(src.type) : "";
   const html = '<div class="drawer-head">' + headerIcon + '<div><h2 class="drawer-title" id="drawer-title">' + title + "</h2>" +
@@ -2172,11 +2172,11 @@ function openSettingsDrawer() {
         '<label class="field">API key env<input id="s-llm-env" value="' + esc(c.llm?.api_key_env || "") + '" placeholder="e.g. OPENCODE_API_KEY" autocomplete="off" spellcheck="false"></label>' +
         '<label class="field">API key file<input id="s-llm-file" value="' + esc(c.llm?.api_key_file || "") + '" placeholder="path to key file (raw or JSON)" autocomplete="off" spellcheck="false"></label>' +
         '<label class="field">API key path<input id="s-llm-path" value="' + esc(c.llm?.api_key_path || "") + '" placeholder="e.g. opencode-go.key" autocomplete="off" spellcheck="false"></label>' +
-        '<p class="hint">The key itself is never stored in config.toml — only the env var name / file path.</p>' +
+        '<p class="hint">The key itself is never stored in the daemon config — only the env var name / file path.</p>' +
       "</section>" +
       '<section class="form-section"><h3>Web security</h3>' +
         '<label class="field">Web token<input id="s-token" type="password" value="" placeholder="leave blank to keep current token" autocomplete="new-password"></label>' +
-        '<div><button type="button" class="btn" id="rotate-token-btn">Rotate token</button> <span class="hint">Generates a new random token, writes it to config.toml and updates this browser.</span></div>' +
+        '<div><button type="button" class="btn" id="rotate-token-btn">Rotate token</button> <span class="hint">Generates a new random token, writes it to the daemon config and updates this browser.</span></div>' +
         '<div class="token-box" id="token-box" hidden><span class="mini-label">New token — copy it now</span>' +
           '<div class="token-box-row"><code id="rotated-token"></code><button type="button" class="btn sm copy-btn" id="copy-token-btn">' + copyBtnInner("Copy") + '</button></div></div>' +
       "</section>" +

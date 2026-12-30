@@ -310,26 +310,84 @@ pub fn push_source_state_json(mut out: std.bytes.Bytes, ss: SourceState) {
     out.push_byte('}')
 }
 
-pub fn push_state_json(mut out: std.bytes.Bytes, st: State) {
-    out.push_str("{\"version\":")
-    out.push_u64(st.version)
-    out.push_str(",\"last_run\":")
-    push_json_string(mut out, st.last_run)
-    out.push_str(",\"sources\":{")
-    let first = true
+pub fn encode_state_binary(st: State) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    put_u32(mut out, STATE_MAGIC.to_u64())
+    put_u8(mut out, BINARY_FORMAT_VERSION)
+    put_u32(mut out, st.version)
+    put_str(mut out, st.last_run)
+    put_u32(mut out, st.sources.len())
     for id in st.sources.keys_view() {
-        if !first { out.push_byte(',') }
-        first = false
-        push_json_string(mut out, id)
-        out.push_byte(':')
         let ss = st.sources.get(id) ?? new_source_state()
-        push_source_state_json(mut out, ss)
+        put_str(mut out, id)
+        put_u32(mut out, ss.items.len())
+        for k in ss.items.keys_view() {
+            put_str(mut out, k)
+            put_bool(mut out, ss.items.get(k) ?? false)
+        }
+        put_u32(mut out, ss.seen_at.len())
+        for k in ss.seen_at.keys_view() {
+            put_str(mut out, k)
+            put_str(mut out, ss.seen_at.get(k) ?? "")
+        }
+        put_str(mut out, ss.items_hash)
+        put_u64(mut out, ss.items_count)
+        put_str(mut out, ss.last_run)
+        put_str(mut out, ss.next_run)
+        put_str(mut out, ss.last_error)
+        put_u64(mut out, ss.last_added)
+        put_u64(mut out, ss.last_removed)
     }
-    out.push_str("}}")
+    out.into_vec()
 }
 
-pub fn state_json(st: State) -> str {
-    let out = std.bytes.Bytes.new()
-    push_state_json(mut out, st)
-    out.to_str() ?? "{}"
+pub fn is_state_binary(bytes: [u8]) -> bool {
+    starts_with_magic(bytes, STATE_MAGIC)
+}
+
+pub fn decode_state_binary(bytes: [u8]) -> State fails { Err } {
+    let r = BinReader { data: bytes, pos: 0 }
+    let magic = read_u32(mut r)?
+    if magic != STATE_MAGIC.to_u64() { fail bin_fail("bad state magic") }
+    let ver = read_u8(mut r)?
+    if ver != BINARY_FORMAT_VERSION { fail bin_fail("unsupported state version ${ver}") }
+    let st = new_state()
+    st.version = read_u32(mut r)?
+    st.last_run = read_str(mut r)?
+    let n = read_u32(mut r)?
+    if n > 100_000u64 { fail bin_fail("too many state sources") }
+    let i = 0u64
+    while i < n {
+        let id = read_str(mut r)?
+        let ss = new_source_state()
+        let item_count = read_u32(mut r)?
+        if item_count > 10_000_000u64 { fail bin_fail("too many state items") }
+        let j = 0u64
+        while j < item_count {
+            let k = read_str(mut r)?
+            let v = read_bool(mut r)?
+            ss.items.insert(k, v)
+            j += 1u64
+        }
+        let seen_count = read_u32(mut r)?
+        if seen_count > 10_000_000u64 { fail bin_fail("too many seen_at entries") }
+        let j2 = 0u64
+        while j2 < seen_count {
+            let k = read_str(mut r)?
+            let v = read_str(mut r)?
+            ss.seen_at.insert(k, v)
+            j2 += 1u64
+        }
+        ss.items_hash = read_str(mut r)?
+        ss.items_count = read_u64(mut r)?
+        ss.last_run = read_str(mut r)?
+        ss.next_run = read_str(mut r)?
+        ss.last_error = read_str(mut r)?
+        ss.last_added = read_u64(mut r)?
+        ss.last_removed = read_u64(mut r)?
+        st.sources.insert(id, ss)
+        i += 1u64
+    }
+    expect_end(r)?
+    st
 }

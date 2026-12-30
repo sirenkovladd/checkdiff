@@ -15,7 +15,7 @@
 # Env overrides (same convention as deploy.sh):
 #   CHECKDIFF_SERVER=foo   SSH alias (default: luiscup)
 #   CHECKDIFF_TOKEN=...    bearer token (default: read from the
-#                          server-side config over SSH, once per run)
+#                          server-side daemon config over SSH, once per run)
 #   CHECKDIFF_BASE=...     API base (default: https://checkdiff.sirenko.ca)
 set -euo pipefail
 
@@ -67,7 +67,7 @@ token() {
   if [ -n "${CHECKDIFF_TOKEN:-}" ]; then
     printf '%s' "$CHECKDIFF_TOKEN"
   else
-    ssh "$SERVER" 'grep -E "^\s*token" ~/.config/checkdiff/config.toml | head -1 | sed -E "s/.*token\s*=\s*\"([^\"]+)\".*/\1/"'
+    ssh "$SERVER" 'if [ -x ~/bin/checkdiff ] && [ -f ~/.config/checkdiff/config.bin ]; then ~/bin/checkdiff -print-token 2>/dev/null; else grep -E "^\s*token" ~/.config/checkdiff/config.toml 2>/dev/null | head -1 | sed -E "s/.*token\s*=\s*\"([^\"]+)\".*/\1/"; fi'
   fi
 }
 

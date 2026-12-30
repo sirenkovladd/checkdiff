@@ -21,8 +21,9 @@ src/                 Blood package (package.blood + package.lock)
   fetchers.blood     source fetchers + type dispatch (HTML parser here too)
   amazon.blood       Amazon headers/interstitial/milestone/product parsing
   llm.blood          page_llm OpenAI/Responses/Anthropic clients + sentinel
-  state.blood        state v2 serialization, v1 migration, trending TTL
-  config.blood       TOML parse/write, defaults, validation
+  state.blood        binary state codec, legacy JSON import, v1 migration, trending TTL
+  config.blood       binary config codec, legacy TOML import, defaults, validation
+  binfmt.blood       binary reader/writer primitives
   types.blood        Source/Config/State/Notification/Data structs
   api.blood          HTTP routes + static UI asset responses
   serialize.blood / parse_req.blood / format.blood
@@ -54,8 +55,9 @@ docs/comparison.md   historical Go-vs-Blood benchmark
 
 1. Add type-specific fields to `Source` in `src/types.blood`
    (`new_source`, `clone_source`).
-2. Parse/write/validate/default fields in `src/config.blood`
-   (`parse_source_toml`, `write_config_toml`, `validate_source`,
+2. Parse/validate/default fields in `src/config.blood`
+   (`parse_source_toml` legacy import, `put_source_binary` /
+   `read_source_binary` binary codec, `validate_source`,
    `apply_source_defaults`), and the JSON source body in
    `src/parse_req.blood` + `src/serialize.blood`.
 3. Implement the fetcher in `src/fetchers.blood` (or its own

@@ -24,16 +24,12 @@ pub service Store {
 }
 
 fn save_config_file(path: str, cfg: Config) needs { std.sys.Fs } fails { Err } {
-    let text = write_config_toml(cfg)
-    match try std.sys.Fs.write_atomic(path, std.bytes.of_str(text)) {
-        .Ok(_) => {},
-        .Err(_) => fail Err.Server { text: "write config failed" },
-    }
+    write_config_binary(path, cfg)?
 }
 
 fn save_state_file(path: str, st: State) needs { std.sys.Fs } fails { Err } {
-    let text = state_json(st)
-    match try std.sys.Fs.write_atomic(path, std.bytes.of_str(text)) {
+    let packed = encode_state_binary(st)
+    match try std.sys.Fs.write_atomic(path, packed) {
         .Ok(_) => {},
         .Err(_) => fail Err.Server { text: "write state failed" },
     }
@@ -397,8 +393,12 @@ fn config_file_changed(shared: std.sync.Shared<std.sync.Mutex<Data>>) -> () need
         .Ok(b) => b,
         .Err(_) => return,
     }
-    let text = bytes_text(bytes)
-    let parsed = match try parse_config(text) {
+    let parsed_res = if is_config_binary(bytes) {
+        try decode_config_binary(bytes)
+    } else {
+        try parse_config(bytes_text(bytes))
+    }
+    let parsed = match parsed_res {
         .Ok(c) => c,
         .Err(_) => {
             std.sync.Shared.with_mutex(shared, { mut d => { d.config_mtime_ns = mtime_ns; d.config_size = size } })

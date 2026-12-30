@@ -108,105 +108,6 @@ pub fn parse_config(text: str) -> Config fails { Err } {
     c
 }
 
-pub fn toml_quote(mut out: std.bytes.Bytes, s: str) {
-    out.push_byte('"')
-    let bs: [u8] = s
-    for i in 0..bs.len() {
-        let b = bs[i]
-        if b == '"' { out.push_str("\\\"") }
-        else if b == '\\' { out.push_str("\\\\") }
-        else if b == '\n' { out.push_str("\\n") }
-        else if b == '\r' { out.push_str("\\r") }
-        else if b == '\t' { out.push_str("\\t") }
-        else if b < 0x20u8 {
-            out.push_str("\\u00")
-            let hi = std.enc.hex_digit_upper(((b >> 4u8) & 0x0fu8).to_u64())
-            let lo = std.enc.hex_digit_upper((b & 0x0fu8).to_u64())
-            out.push_byte(hi)
-            out.push_byte(lo)
-        } else {
-            out.push_byte(b)
-        }
-    }
-    out.push_byte('"')
-}
-
-fn toml_str_field(mut out: std.bytes.Bytes, key: str, val: str) {
-    if val.len() == 0u64 { return }
-    out.push_str(key)
-    out.push_str(" = ")
-    toml_quote(mut out, val)
-    out.push_byte('\n')
-}
-
-fn toml_int_field(mut out: std.bytes.Bytes, key: str, val: i64) {
-    if val == 0 { return }
-    out.push_str(key)
-    out.push_str(" = ")
-    out.push_i64(val)
-    out.push_byte('\n')
-}
-
-fn toml_bool_field(mut out: std.bytes.Bytes, key: str, val: bool) {
-    if !val { return }
-    out.push_str(key)
-    out.push_str(" = true\n")
-}
-
-pub fn write_config_toml(c: Config) -> str {
-    let out = std.bytes.Bytes.new()
-    out.push_str("[ntfy]\n")
-    toml_str_field(mut out, "server", c.ntfy_server)
-    toml_str_field(mut out, "topic", c.ntfy_topic)
-    out.push_str("\n[check]\n")
-    toml_str_field(mut out, "check_interval", c.check_interval)
-    out.push_str("\n[web]\n")
-    toml_str_field(mut out, "listen", c.web_listen)
-    toml_str_field(mut out, "token", c.web_token)
-    out.push_str("\n[llm]\n")
-    toml_str_field(mut out, "provider", c.llm_provider)
-    toml_str_field(mut out, "server", c.llm_server)
-    toml_str_field(mut out, "model", c.llm_model)
-    toml_str_field(mut out, "api_key_env", c.llm_api_key_env)
-    toml_str_field(mut out, "api_key_file", c.llm_api_key_file)
-    toml_str_field(mut out, "api_key_path", c.llm_api_key_path)
-    toml_int_field(mut out, "max_tokens", c.llm_max_tokens)
-    for s in c.sources {
-        out.push_str("\n[[sources]]\n")
-        toml_str_field(mut out, "id", s.id)
-        toml_str_field(mut out, "name", s.name)
-        toml_str_field(mut out, "type", s.type)
-        toml_str_field(mut out, "url", s.url)
-        toml_str_field(mut out, "owner", s.owner)
-        toml_str_field(mut out, "repo", s.repo)
-        toml_str_field(mut out, "ref", s.ref)
-        toml_str_field(mut out, "path", s.path)
-        toml_str_field(mut out, "selector", s.selector)
-        toml_str_field(mut out, "prompt", s.prompt)
-        toml_str_field(mut out, "llm_model", s.llm_model)
-        toml_str_field(mut out, "items_path", s.items_path)
-        toml_str_field(mut out, "id_field", s.id_field)
-        toml_str_field(mut out, "title_field", s.title_field)
-        toml_str_field(mut out, "link_field", s.link_field)
-        toml_str_field(mut out, "link", s.link)
-        toml_int_field(mut out, "league_id", s.league_id)
-        toml_int_field(mut out, "team_id", s.team_id)
-        toml_int_field(mut out, "client_id", s.client_id)
-        toml_str_field(mut out, "tracking_no", s.tracking_no)
-        toml_str_field(mut out, "server_name", s.server_name)
-        toml_str_field(mut out, "topic", s.topic)
-        toml_str_field(mut out, "check_interval", s.check_interval)
-        toml_str_field(mut out, "cookies", s.cookies)
-        toml_str_field(mut out, "referer", s.referer)
-        toml_bool_field(mut out, "ignore_removals", s.ignore_removals)
-        toml_bool_field(mut out, "hide_source", s.hide_source)
-        toml_str_field(mut out, "forget_after", s.forget_after)
-        out.push_str("enabled = ")
-        out.push_str(if s.enabled { "true\n" } else { "false\n" })
-    }
-    out.to_str() ?? ""
-}
-
 pub fn validate_source(s: Source) fails { Err } {
     if s.id == "" { fail Err.BadRequest { text: "validate: id is required" } }
     if s.type == "" { fail Err.BadRequest { text: "validate: type is required" } }
@@ -270,5 +171,143 @@ pub fn apply_source_defaults(mut s: Source) {
     }
     if s.type == "parcel" && s.server_name == "" {
         s.server_name = "shipper.ubismartparcel.com"
+    }
+}
+
+fn put_source_binary(mut out: std.bytes.Bytes, s: Source) {
+    put_str(mut out, s.id)
+    put_str(mut out, s.name)
+    put_str(mut out, s.type)
+    put_str(mut out, s.url)
+    put_str(mut out, s.owner)
+    put_str(mut out, s.repo)
+    put_str(mut out, s.ref)
+    put_str(mut out, s.path)
+    put_str(mut out, s.selector)
+    put_str(mut out, s.prompt)
+    put_str(mut out, s.llm_model)
+    put_str(mut out, s.items_path)
+    put_str(mut out, s.id_field)
+    put_str(mut out, s.title_field)
+    put_str(mut out, s.link_field)
+    put_str(mut out, s.link)
+    put_i64(mut out, s.league_id)
+    put_i64(mut out, s.team_id)
+    put_i64(mut out, s.client_id)
+    put_str(mut out, s.tracking_no)
+    put_str(mut out, s.server_name)
+    put_str(mut out, s.topic)
+    put_str(mut out, s.check_interval)
+    put_str(mut out, s.cookies)
+    put_str(mut out, s.referer)
+    put_bool(mut out, s.ignore_removals)
+    put_bool(mut out, s.hide_source)
+    put_str(mut out, s.forget_after)
+    put_bool(mut out, s.enabled)
+}
+
+fn read_source_binary(mut r: BinReader) -> Source fails { Err } {
+    let s = new_source()
+    s.id = read_str(mut r)?
+    s.name = read_str(mut r)?
+    s.type = read_str(mut r)?
+    s.url = read_str(mut r)?
+    s.owner = read_str(mut r)?
+    s.repo = read_str(mut r)?
+    s.ref = read_str(mut r)?
+    s.path = read_str(mut r)?
+    s.selector = read_str(mut r)?
+    s.prompt = read_str(mut r)?
+    s.llm_model = read_str(mut r)?
+    s.items_path = read_str(mut r)?
+    s.id_field = read_str(mut r)?
+    s.title_field = read_str(mut r)?
+    s.link_field = read_str(mut r)?
+    s.link = read_str(mut r)?
+    s.league_id = read_i64(mut r)?
+    s.team_id = read_i64(mut r)?
+    s.client_id = read_i64(mut r)?
+    s.tracking_no = read_str(mut r)?
+    s.server_name = read_str(mut r)?
+    s.topic = read_str(mut r)?
+    s.check_interval = read_str(mut r)?
+    s.cookies = read_str(mut r)?
+    s.referer = read_str(mut r)?
+    s.ignore_removals = read_bool(mut r)?
+    s.hide_source = read_bool(mut r)?
+    s.forget_after = read_str(mut r)?
+    s.enabled = read_bool(mut r)?
+    s
+}
+
+pub fn encode_config_binary(c: Config) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    put_u32(mut out, CONFIG_MAGIC.to_u64())
+    put_u8(mut out, BINARY_FORMAT_VERSION)
+    put_str(mut out, c.ntfy_server)
+    put_str(mut out, c.ntfy_topic)
+    put_str(mut out, c.check_interval)
+    put_str(mut out, c.web_listen)
+    put_str(mut out, c.web_token)
+    put_str(mut out, c.llm_provider)
+    put_str(mut out, c.llm_server)
+    put_str(mut out, c.llm_model)
+    put_str(mut out, c.llm_api_key_env)
+    put_str(mut out, c.llm_api_key_file)
+    put_str(mut out, c.llm_api_key_path)
+    put_i64(mut out, c.llm_max_tokens)
+    put_u32(mut out, c.sources.len())
+    for s in c.sources {
+        put_source_binary(mut out, s)
+    }
+    out.into_vec()
+}
+
+pub fn is_config_binary(bytes: [u8]) -> bool {
+    starts_with_magic(bytes, CONFIG_MAGIC)
+}
+
+pub fn decode_config_binary(bytes: [u8]) -> Config fails { Err } {
+    let r = BinReader { data: bytes, pos: 0 }
+    let magic = read_u32(mut r)?
+    if magic != CONFIG_MAGIC.to_u64() { fail bin_fail("bad config magic") }
+    let ver = read_u8(mut r)?
+    if ver != BINARY_FORMAT_VERSION { fail bin_fail("unsupported config version ${ver}") }
+    let c = default_config()
+    c.ntfy_server = read_str(mut r)?
+    c.ntfy_topic = read_str(mut r)?
+    c.check_interval = read_str(mut r)?
+    c.web_listen = read_str(mut r)?
+    c.web_token = read_str(mut r)?
+    c.llm_provider = read_str(mut r)?
+    c.llm_server = read_str(mut r)?
+    c.llm_model = read_str(mut r)?
+    c.llm_api_key_env = read_str(mut r)?
+    c.llm_api_key_file = read_str(mut r)?
+    c.llm_api_key_path = read_str(mut r)?
+    c.llm_max_tokens = read_i64(mut r)?
+    let n = read_u32(mut r)?
+    if n > 10_000u64 { fail bin_fail("too many sources") }
+    let i = 0u64
+    while i < n {
+        c.sources.push(read_source_binary(mut r)?)
+        i += 1u64
+    }
+    expect_end(r)?
+    c
+}
+
+pub fn write_config_binary(path: str, c: Config) needs { std.sys.Fs } fails { Err } {
+    let bytes = encode_config_binary(c)
+    match try std.sys.Fs.write_atomic(path, bytes) {
+        .Ok(_) => {},
+        .Err(_) => fail Err.Server { text: "write config ${path}: failed" },
+    }
+    match try std.sys.Fs.open(path, std.sys.OpenHow.ReadWrite) {
+        .Ok(fd) => {
+            let _ = try std.sys.set_file_mode(fd, 0o600u32);
+            std.sys.close_quiet(move fd)
+        },
+        .Err(_) => {},
     }
 }

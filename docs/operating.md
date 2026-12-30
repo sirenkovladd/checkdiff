@@ -17,8 +17,12 @@ the code.
 - **Access restriction**: Tailscale CGNAT range +
   `216.180.67.170/32` (the user's home/office). You cannot reach
   the URL from arbitrary networks.
-- **Files**: config `~/.config/checkdiff/config.toml`; state
-  `~/.local/share/checkdiff/state.json`.
+- **Files**: settings+sources `~/.config/checkdiff/config.bin` (mode
+  `0600`); state `~/.local/share/checkdiff/state.bin`. Both are compact
+  binary files (magic/version headers), not hand-editable; manage them
+  through the web UI/API. Legacy `config.toml`/`state.json` are
+  auto-imported on first start when the `.bin` files are absent and
+  left untouched for rollback.
 
 ## Authentication
 
@@ -30,9 +34,10 @@ can load. Get the token without printing it (it is a credential):
 TOKEN=$(scripts/checkdiff-api token)
 ```
 
-The raw form is `grep`ping `token` out of
-`~/.config/checkdiff/config.toml` over SSH; the script does that
-for you and honours `CHECKDIFF_TOKEN` when already set.
+The script reads the token over SSH with
+`~/bin/checkdiff -print-token` (or greps the legacy `config.toml` if
+the `.bin` config does not exist yet); it honours `CHECKDIFF_TOKEN`
+when already set.
 
 Rotate with `POST /api/rotate-token`, which returns the new
 token and updates the config in one step. Afterwards, update the
@@ -83,7 +88,7 @@ Raw curl is still fine for external consumers; the endpoints are
 polls every 5s. `config.web.token` is masked to `"****"`.
 
 `GET /api/sources` is the source of truth for configuration; the
-TOML on the server is just its serialised form. The daemon also
+binary `config.bin` on the server is its persisted form. The daemon also
 maintains state: checks update in memory and flush to disk once per
 scheduler batch; shutdown writes the top-level `last_run`.
 
@@ -166,12 +171,12 @@ drain). Omitting `web.token` leaves it unchanged; setting it to `""`
 makes subsequent API requests return 401 (the listener stays bound;
 restore a non-empty token to regain access).
 
-API calls update in memory and write `config.toml`; the 1-second
-polling watcher reloads the file (source/settings changes apply live
-without a restart, removed-source state is pruned, invalid edits are
-ignored and the previous config stays active). Hand edits to
-`~/.config/checkdiff/config.toml` work the same way, except they skip
-per-source validation before the file is parsed.
+API calls update in memory and write `config.bin`; the 1-second
+polling watcher stats the file, decodes the binary config, and applies
+source/settings changes live without a restart (removed-source state
+is pruned; invalid writes are ignored and the previous config stays
+active). Because the file is binary, make configuration changes
+through the web UI or API rather than hand-editing it.
 
 ## Troubleshooting: a source fails or returns 403
 

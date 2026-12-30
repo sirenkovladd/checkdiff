@@ -8,65 +8,16 @@ fn generate_token() -> str needs { std.sys.Random } fails { Err } {
     std.enc.base64_str(bytes, std.enc.Base64.UrlNoPad)
 }
 
-fn default_config_template(token: str) -> str {
-    let tpl = """
-# checkdiff config — auto-generated on first run.
-#
-# The web UI token below was generated for this install. To rotate
-# it, edit this file and restart the daemon.
-
-[ntfy]
-server = "https://ntfy.sh"
-topic  = "REPLACE_ME"
-
-[web]
-listen = "127.0.0.1:8080"
-token  = "__GENERATED_TOKEN__"
-
-[check]
-# Default interval when a source doesn't set its own check_interval.
-check_interval = "1h"
-
-# Optional LLM summarizer for page_llm sources. The key itself
-# is never stored here — only where to find it. With no model
-# set, page_llm sources send a static from/to diff instead of
-# an LLM summary.
-#
-# [llm]
-# provider     = "responses"                    # openai, anthropic, or responses (match the model's endpoint)
-# server       = "https://opencode.ai/zen/go/v1" # opencode Go base URL
-# model        = "muse-spark-1.3-contributor"
-# api_key_env  = "OPENCODE_API_KEY"              # env var holding the key
-# api_key_file = "/path/to/key"                 # or a file (raw or JSON)
-# api_key_path = "opencode-go.key"              # dot path into a JSON store (e.g. ~/.pi/agent/auth.json)
-# max_tokens   = 300
-
-# Each [[sources]] block is one thing to monitor. The example below
-# is commented out — uncomment and edit to add your first source.
-#
-# [[sources]]
-# id              = "openrouter-models"
-# name            = "OpenRouter Models"
-# type            = "json"
-# url             = "https://openrouter.ai/api/v1/models"
-# enabled         = true
-# check_interval  = "30m"
-# topic           = "my-own-channel"   # optional; blank = global [ntfy].topic
-# items_path      = "data"
-# id_field        = "id"
-# title_field     = "name"
-# hide_source     = true   # omit the "Source: <url>" trailer from the notification body
-"""
-    tpl.replace("__GENERATED_TOKEN__", token)
+fn legacy_sibling(path: str, new_suffix: str, old_suffix: str) -> str {
+    if path.ends_with(new_suffix) {
+        let base = path[0u64..path.len() - new_suffix.len()]
+        "${base}${old_suffix}"
+    } else {
+        ""
+    }
 }
 
-fn ensure_config_for_daemon(path: str) -> () needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { Err } {
-    let exists = match try std.sys.Fs.exists(path) {
-        .Ok(v) => v,
-        .Err(_) => fail Err.Server { text: "stat config ${path}: failed" },
-    }
-    if exists { return }
-    let token = generate_token()?
+fn ensure_parent_dir(path: str) needs { std.sys.Fs } fails { Err } {
     let slash: i64 = -1
     let bs: [u8] = path
     let i: u64 = 0
@@ -78,31 +29,54 @@ fn ensure_config_for_daemon(path: str) -> () needs { std.sys.Fs, std.sys.Random,
         let parent = path[0u64..slash.to_u64()]
         match try std.sys.Fs.make_dir_all(parent) {
             .Ok(_) => {},
-            .Err(_) => fail Err.Server { text: "mkdir config dir: failed" },
+            .Err(_) => fail Err.Server { text: "mkdir ${parent}: failed" },
         }
     }
-    let body = default_config_template(token.clone())
-    match try std.sys.Fs.write_atomic(path, std.bytes.of_str(body)) {
-        .Ok(_) => {},
-        .Err(_) => fail Err.Server { text: "write config ${path}: failed" },
-    }
-    // The generated config contains the web token; keep it owner-only.
-    match try std.sys.Fs.open(path, std.sys.OpenHow.ReadWrite) {
-        .Ok(fd) => {
-            let _ = try std.sys.set_file_mode(fd, 0o600u32);
-            std.sys.close_quiet(move fd)
-        },
-        .Err(_) => {},
-    }
+}
+
+fn write_default_config(path: str) -> Config needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { Err } {
+    let token = generate_token()?
+    let cfg = default_config()
+    cfg.web_token = token.clone()
+    cfg.ntfy_topic = "REPLACE_ME"
+    ensure_parent_dir(path)?
+    write_config_binary(path, cfg)?
     std.sys.Stdio.eprintln("==========================================================")
     std.sys.Stdio.eprintln("generated new config at ${path}")
     std.sys.Stdio.eprintln("web UI token: ${token}")
     std.sys.Stdio.eprintln("paste the token into the web UI's sign-in form.")
     std.sys.Stdio.eprintln("==========================================================")
+    cfg
 }
 
 fn load_config_file(path: str) -> (Config, i64, u64) needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { Err } {
-    ensure_config_for_daemon(path.clone())?
+    let exists = match try std.sys.Fs.exists(path) {
+        .Ok(v) => v,
+        .Err(_) => fail Err.Server { text: "stat config ${path}: failed" },
+    }
+    if !exists {
+        let legacy = legacy_sibling(path.clone(), ".bin", ".toml")
+        let mut_legacy_exists = false
+        if legacy.len() > 0u64 {
+            match try std.sys.Fs.exists(legacy.clone()) {
+                .Ok(v) => { mut_legacy_exists = v },
+                .Err(_) => {},
+            }
+        }
+        if mut_legacy_exists {
+            let bytes = match try std.sys.Fs.read(legacy.clone()) {
+                .Ok(b) => b,
+                .Err(_) => fail Err.Server { text: "read legacy config ${legacy}: failed" },
+            }
+            let text = bytes_text(bytes)
+            let cfg = parse_config(text)?
+            ensure_parent_dir(path)?
+            write_config_binary(path.clone(), cfg)?
+            std.sys.Stdio.eprintln("checkdiff: migrated legacy config ${legacy} -> ${path}")
+        } else {
+            let _ = write_default_config(path.clone())?
+        }
+    }
     let stat = match try std.sys.Fs.stat(path) {
         .Ok(v) => v,
         .Err(_) => fail Err.Server { text: "stat config ${path}: failed" },
@@ -111,21 +85,63 @@ fn load_config_file(path: str) -> (Config, i64, u64) needs { std.sys.Fs, std.sys
         .Ok(b) => b,
         .Err(_) => fail Err.Server { text: "read config ${path}: failed" },
     }
-    let text = std.text.from_utf8_lossy(bytes)
-    let cfg = parse_config(text)?
+    let cfg = if is_config_binary(bytes) {
+        decode_config_binary(bytes)?
+    } else {
+        parse_config(bytes_text(bytes))?
+    }
     (cfg, stat.modified.ns, stat.len)
 }
 
-fn load_state_file(path: str) -> State needs { std.sys.Fs } {
-    let bytes = match try std.sys.Fs.read(path) {
-        .Ok(b) => b,
-        .Err(_) => return new_state(),
+fn load_state_file(path: str) -> State needs { std.sys.Fs, std.sys.Stdio } {
+    let exists = match try std.sys.Fs.exists(path) {
+        .Ok(v) => v,
+        .Err(_) => false,
     }
-    let text = std.text.from_utf8_lossy(bytes)
-    match try parse_state(text) {
-        .Ok(s) => s,
-        .Err(_) => new_state(),
+    if exists {
+        let bytes = match try std.sys.Fs.read(path) {
+            .Ok(b) => b,
+            .Err(_) => return new_state(),
+        }
+        if is_state_binary(bytes) {
+            match try decode_state_binary(bytes) {
+                .Ok(s) => return s,
+                .Err(_) => return new_state(),
+            }
+        }
+        let text = bytes_text(bytes)
+        match try parse_state(text) {
+            .Ok(s) => return s,
+            .Err(_) => return new_state(),
+        }
     }
+    let legacy = legacy_sibling(path.clone(), ".bin", ".json")
+    if legacy.len() > 0u64 {
+        let has_legacy = match try std.sys.Fs.exists(legacy.clone()) {
+            .Ok(v) => v,
+            .Err(_) => false,
+        }
+        if has_legacy {
+            let bytes = match try std.sys.Fs.read(legacy.clone()) {
+                .Ok(b) => b,
+                .Err(_) => return new_state(),
+            }
+            let text = bytes_text(bytes)
+            match try parse_state(text) {
+                .Ok(s) => {
+                    ensure_parent_dir(path.clone()) ?? ()
+                    let packed = encode_state_binary(s)
+                    match try std.sys.Fs.write_atomic(path.clone(), packed) {
+                        .Ok(_) => std.sys.Stdio.eprintln("checkdiff: migrated legacy state ${legacy} -> ${path}"),
+                        .Err(_) => {},
+                    }
+                    return s
+                },
+                .Err(_) => return new_state(),
+            }
+        }
+    }
+    new_state()
 }
 
 fn parse_port(s: str) -> u16 {
@@ -180,15 +196,15 @@ fn parse_listen(s: str) -> (u32, u16) {
 
 fn default_config_path() -> str needs { std.sys.Env } {
     match std.sys.Env.var_non_empty("HOME") {
-        .Some(home) => "${home}/.config/checkdiff/config.toml",
-        .None => "config.toml",
+        .Some(home) => "${home}/.config/checkdiff/config.bin",
+        .None => "config.bin",
     }
 }
 
 fn default_state_path() -> str needs { std.sys.Env } {
     match std.sys.Env.var_non_empty("HOME") {
-        .Some(home) => "${home}/.local/share/checkdiff/state.json",
-        .None => "state.json",
+        .Some(home) => "${home}/.local/share/checkdiff/state.bin",
+        .None => "state.bin",
     }
 }
 
@@ -197,6 +213,7 @@ struct Cli {
     state_path: str,
     gh_path: str,
     verbose: bool,
+    print_token: bool,
 }
 
 fn parse_cli(args: Vec<str>) -> Cli needs { std.sys.Env } {
@@ -204,6 +221,7 @@ fn parse_cli(args: Vec<str>) -> Cli needs { std.sys.Env } {
     let st = default_state_path()
     let gh_path = ""
     let verbose = false
+    let print_token = false
     let i: u64 = 0
     while i < args.len() {
         let a = args.get(i) ?? ""
@@ -219,11 +237,14 @@ fn parse_cli(args: Vec<str>) -> Cli needs { std.sys.Env } {
         } else if a == "-v" || a == "--verbose" {
             verbose = true
             i += 1u64
+        } else if a == "-print-token" || a == "--print-token" {
+            print_token = true
+            i += 1u64
         } else {
             i += 1u64
         }
     }
-    Cli { config_path: cfg, state_path: st, gh_path: gh_path, verbose: verbose }
+    Cli { config_path: cfg, state_path: st, gh_path: gh_path, verbose: verbose, print_token: print_token }
 }
 
 fn serve_app(listener: std.os.Fd, signals: std.sys.SignalWatcher) -> bool needs { http.App, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, Store } fails { Err } {
@@ -253,6 +274,10 @@ pub fn main() fails { std.sys.IoError } {
             },
         }
         let (cfg, config_mtime_ns, config_size) = loaded
+        if cli.print_token {
+            std.sys.Stdio.write_out(std.bytes.of_str("${cfg.web_token}\n"))?
+            return
+        }
         let st = load_state_file(cli.state_path.clone())
         let mut_loaded_state = st
         let valid_ids: Vec<str> = []
