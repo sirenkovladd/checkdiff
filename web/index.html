@@ -1,9 +1,18 @@
 <!doctype html>
-<html lang="en" data-theme="dark">
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>checkdiff</title>
+<script>
+(function () {
+  try {
+    var stored = localStorage.getItem("checkdiff.theme");
+    var dark = stored === "dark" || (!stored && !window.matchMedia("(prefers-color-scheme: light)").matches);
+    document.documentElement.dataset.theme = dark ? "dark" : "light";
+  } catch (_) { document.documentElement.dataset.theme = "dark"; }
+})();
+</script>
 <link rel="icon" href="favicon.svg" type="image/svg+xml">
 <link rel="alternate icon" href="favicon.ico" sizes="32x32">
 <link rel="stylesheet" href="style.css">
@@ -24,7 +33,11 @@
         <input type="password" id="token-input" placeholder="Token" autocomplete="current-password" autofocus>
       </label>
       <p id="login-error" class="form-error" role="alert" hidden></p>
-      <button type="submit" class="btn primary" id="connect-btn">Connect</button>
+      <button type="submit" class="btn primary loading-btn" id="connect-btn" data-state="idle">
+        <span class="load-label">Connect</span>
+        <span class="load-ic load-spin" aria-hidden="true"><svg class="icon" viewBox="0 0 24 24" fill="none"><circle cx="12" cy="12" r="9" stroke="currentColor" stroke-opacity=".25" stroke-width="2.5"/><path d="M21 12a9 9 0 0 0-9-9" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"/></svg></span>
+        <span class="load-ic load-done" aria-hidden="true"><svg class="icon icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="m5 12 4 4L19 6"/></svg></span>
+      </button>
     </form>
   </div>
 </div>
@@ -62,6 +75,8 @@
   </header>
 
   <main class="content">
+    <h1 class="sr-only">checkdiff sources</h1>
+    <div class="sr-only" id="boot-status" role="status" aria-live="polite"></div>
     <section class="summary" aria-label="Overview">
       <div class="stat">
         <div class="stat-label">Active sources</div>
@@ -69,29 +84,43 @@
         <div class="stat-line" id="stat-paused">0 paused</div>
       </div>
       <div class="stat">
-        <div class="stat-label">Items watched</div>
+        <div class="stat-label">Items tracked</div>
         <div class="stat-value num" id="stat-items">0</div>
         <div class="stat-line" id="stat-types">across 0 source types</div>
       </div>
       <div class="stat">
-        <div class="stat-label">Last diff</div>
+        <div class="stat-label" title="Additions and removals across enabled sources’ latest checks">Last run diffs</div>
         <div class="stat-value num"><span class="add" id="stat-added">+0</span> <span class="rem" id="stat-removed">−0</span></div>
         <div class="stat-line" id="stat-changed">0 sources changed</div>
       </div>
       <div class="stat">
         <div class="stat-label">Health</div>
-        <div class="stat-value num ok" id="stat-health">All clear</div>
-        <div class="stat-line" id="stat-health-line">0 errors</div>
+        <div class="stat-value num" id="stat-health">—</div>
+        <div class="stat-line" id="stat-health-line">Checking…</div>
       </div>
     </section>
+
+    <div class="boot-error" id="boot-error" role="alert" hidden>
+      <div class="boot-error-icon" aria-hidden="true">
+        <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M12 8v5M12 16.5v.2"/><path d="M10.3 4.7 2.8 18a1.6 1.6 0 0 0 1.4 2.4h15.6a1.6 1.6 0 0 0 1.4-2.4L13.7 4.7a1.9 1.9 0 0 0-3.4 0Z"/></svg>
+      </div>
+      <div class="boot-error-copy">
+        <strong>Couldn’t load checkdiff</strong>
+        <p id="boot-error-text">The server didn’t answer.</p>
+      </div>
+      <div class="boot-error-actions">
+        <button class="btn primary" id="boot-retry-btn" type="button">Retry</button>
+        <button class="btn" id="boot-logout-btn" type="button">Sign out</button>
+      </div>
+    </div>
 
     <div class="toolbar">
       <div class="tabs" role="tablist" aria-label="Filter sources" id="filter-tabs">
         <span class="tabs-indicator" id="tab-indicator" aria-hidden="true"></span>
-        <button class="tab" role="tab" aria-selected="true" data-filter="all">All <span class="tab-count" data-count="all">0</span></button>
-        <button class="tab" role="tab" aria-selected="false" data-filter="active">Active <span class="tab-count" data-count="active">0</span></button>
-        <button class="tab" role="tab" aria-selected="false" data-filter="paused">Paused <span class="tab-count" data-count="paused">0</span></button>
-        <button class="tab" role="tab" aria-selected="false" data-filter="errors">Errors <span class="tab-count" data-count="errors">0</span></button>
+        <button class="tab" id="tab-all" role="tab" aria-selected="true" aria-controls="sources-panel" data-filter="all">All <span class="tab-count" data-count="all">0</span></button>
+        <button class="tab" id="tab-active" role="tab" aria-selected="false" aria-controls="sources-panel" data-filter="active">Active <span class="tab-count" data-count="active">0</span></button>
+        <button class="tab" id="tab-paused" role="tab" aria-selected="false" aria-controls="sources-panel" data-filter="paused">Paused <span class="tab-count" data-count="paused">0</span></button>
+        <button class="tab" id="tab-errors" role="tab" aria-selected="false" aria-controls="sources-panel" data-filter="errors">Errors <span class="tab-count" data-count="errors">0</span></button>
       </div>
       <div class="toolbar-right">
         <button class="btn primary" id="add-btn">
@@ -101,7 +130,7 @@
       </div>
     </div>
 
-    <div class="table-wrap">
+    <div class="table-wrap" id="sources-panel" role="tabpanel" aria-labelledby="tab-all">
       <table>
         <thead>
           <tr>

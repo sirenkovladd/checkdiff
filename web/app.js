@@ -24,6 +24,10 @@ let lastLoadedAt = 0;
 let pollErrorShown = "";
 let confirmAction = null;
 let pollTimer = null;
+let bootLoading = false;
+let lastOverviewSig = "";
+let tabIndicatorReady = false;
+let drawerCloseTimer = null;
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
@@ -58,6 +62,165 @@ function esc(s) {
   return String(s == null ? "" : s)
     .replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;")
     .replaceAll('"', "&quot;").replaceAll("'", "&#39;");
+}
+
+const SPIN_SVG = '<svg class="icon" viewBox="0 0 24 24" fill="none" aria-hidden="true"><circle cx="12" cy="12" r="9" stroke="currentColor" stroke-opacity=".25" stroke-width="2.5"/><path d="M21 12a9 9 0 0 0-9-9" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"/></svg>';
+
+function loadingBtnInner(label) {
+  return '<span class="load-label">' + esc(label) + '</span>' +
+    '<span class="load-ic load-spin" aria-hidden="true">' + SPIN_SVG + '</span>' +
+    '<span class="load-ic load-done" aria-hidden="true">' + ICONS.check + '</span>';
+}
+function copyBtnInner(label) {
+  return '<span class="copy-slot"><span class="copy-ic">' + ICONS.copy + '</span><span class="copy-ck">' + ICONS.check + '</span></span>' +
+    (label ? '<span class="copy-label">' + esc(label) + '</span>' : '');
+}
+const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
+function cssMs(name, fallback) {
+  const v = parseFloat(getComputedStyle(document.documentElement).getPropertyValue(name));
+  return Number.isFinite(v) ? v : fallback;
+}
+function shake(el) {
+  if (!el) return;
+  el.classList.remove("is-shaking");
+  void el.offsetWidth;
+  el.classList.add("is-shaking");
+  setTimeout(() => el.classList.remove("is-shaking"), 360);
+}
+async function runWithLoading(btn, task, opts = {}) {
+  const showDone = opts.showDone !== false;
+  if (!btn) {
+    try { await task(); return { ok: true }; } catch (error) { return { ok: false, error }; }
+  }
+  if (btn.getAttribute("aria-busy") === "true") return { ok: false, skipped: true };
+  btn.setAttribute("aria-busy", "true");
+  let shownAt = null;
+  const reveal = setTimeout(() => {
+    if (!btn.isConnected) return;
+    btn.dataset.state = "loading";
+    shownAt = performance.now();
+  }, cssMs("--loading-btn-delay", 300));
+  let error = null;
+  try { await task(); } catch (err) { error = err; }
+  clearTimeout(reveal);
+  if (shownAt !== null) {
+    const left = cssMs("--loading-btn-min", 500) - (performance.now() - shownAt);
+    if (left > 0) await sleep(left);
+  }
+  if (error) {
+    btn.removeAttribute("aria-busy");
+    if (btn.isConnected) btn.dataset.state = "idle";
+    return { ok: false, error };
+  }
+  btn.removeAttribute("aria-busy");
+  if (showDone && btn.isConnected) {
+    btn.dataset.state = "done";
+    await sleep(opts.doneHold || 1100);
+  }
+  if (btn.isConnected) btn.dataset.state = "idle";
+  return { ok: true };
+}
+function overviewSignature(data) {
+  const st = (data && data.state && typeof data.state === "object") ? data.state : {};
+  const lite = {};
+  Object.keys(st).sort().forEach(k => {
+    const x = st[k] || {};
+    lite[k] = [x.items_count || 0, x.last_added || 0, x.last_removed || 0, x.last_run || "", x.next_run || "", x.last_error || ""];
+  });
+  return JSON.stringify({
+    sources: data.sources || [],
+    state: lite,
+    defaultInterval: (data.config && data.config.check && data.config.check.interval) || ""
+  });
+}
+function setStatNumber(id, text, value) {
+  const el = document.getElementById(id);
+  if (!el) return;
+  const prev = el.dataset.num;
+  if (prev === undefined) {
+    el.dataset.num = text; el.dataset.val = String(value);
+    el.textContent = text;
+    return;
+  }
+  if (prev === text) { el.dataset.val = String(value); return; }
+  const prevVal = Number(el.dataset.val) || 0;
+  const dir = value >= prevVal ? "1" : "-1";
+  el.dataset.num = text; el.dataset.val = String(value);
+  el.classList.remove("is-animating");
+  el.style.setProperty("--subtle-dir", dir);
+  el.setAttribute("aria-label", text);
+  const sameLen = prev.length === text.length;
+  el.replaceChildren();
+  [...text].forEach((ch, i) => {
+    if (!/[0-9]/.test(ch) || (sameLen && prev[i] === ch)) { el.append(ch); return; }
+    const slot = document.createElement("span");
+    slot.className = "t-subtle-slot";
+    if (sameLen && /[0-9]/.test(prev[i])) {
+      const old = document.createElement("span");
+      old.className = "t-subtle-old"; old.setAttribute("aria-hidden", "true"); old.textContent = prev[i];
+      slot.append(old);
+    }
+    const fresh = document.createElement("span");
+    fresh.className = "t-subtle-new"; fresh.textContent = ch;
+    slot.append(fresh);
+    el.append(slot);
+  });
+  void el.offsetHeight;
+  el.classList.add("is-animating");
+}
+function captureBodyFocus() {
+  const el = document.activeElement;
+  if (!el || el === document.body || !body.contains(el)) return null;
+  const row = el.closest("tr[data-id]");
+  return { id: row ? row.dataset.id : null, action: el.dataset ? el.dataset.action : null, view: el.classList.contains("src-name") };
+}
+function restoreBodyFocus(f) {
+  if (!f || !f.id) return;
+  const rows = Array.from(body.querySelectorAll("tr[data-id]")).filter(r => r.dataset.id === f.id);
+  for (const row of rows) {
+    const target = (f.action && row.querySelector('[data-action="' + f.action + '"]')) || (f.view && row.querySelector(".src-name"));
+    if (target) { target.focus({ preventScroll: true }); return; }
+  }
+}
+function skeletonRowsHTML() {
+  const row = '<tr class="row skel-row" aria-hidden="true">' +
+    '<td class="cell-source"><div class="src"><span class="skel-box"></span><div class="src-copy"><span class="skel-bar" style="width:56%"></span><span class="skel-bar skel-sub" style="width:34%"></span></div></div></td>' +
+    '<td class="cell-status"><span class="skel-pill"></span></td>' +
+    '<td class="cell-schedule"><span class="skel-bar" style="width:50%"></span><span class="skel-bar skel-sub" style="width:36%"></span></td>' +
+    '<td class="cell-change"><span class="skel-pill skel-chip"></span><span class="skel-bar skel-sub" style="width:46%"></span></td>' +
+    '<td class="cell-actions"><div class="row-actions"><span class="skel-btn"></span><span class="skel-btn"></span><span class="skel-dot"></span></div></td></tr>';
+  return row.repeat(7);
+}
+function previewSkeletonHTML() {
+  return '<div class="preview-skel" aria-hidden="true"><span class="skel-bar" style="width:30%"></span>' +
+    '<div class="preview-skel-card"><span class="skel-bar" style="width:62%"></span><span class="skel-bar" style="width:84%"></span><span class="skel-bar" style="width:46%"></span></div></div>' +
+    '<span class="sr-only" role="status">Loading current content…</span>';
+}
+function showCopied(btn) {
+  if (!btn) return;
+  if (btn._copyTimer) clearTimeout(btn._copyTimer);
+  btn.dataset.copied = "true";
+  const labelEl = btn.querySelector(".copy-label");
+  if (labelEl) {
+    if (!btn.dataset.copyLabel) btn.dataset.copyLabel = labelEl.textContent;
+    if (labelEl.textContent !== "Copied") {
+      labelEl.classList.add("is-swap");
+      setTimeout(() => { labelEl.textContent = "Copied"; labelEl.classList.remove("is-swap"); }, cssMs("--copy-text", 180));
+    }
+  } else {
+    if (!btn.dataset.copyAria) btn.dataset.copyAria = btn.getAttribute("aria-label") || "";
+    btn.setAttribute("aria-label", "Copied");
+  }
+  btn._copyTimer = setTimeout(() => {
+    btn.dataset.copied = "false";
+    if (labelEl) {
+      labelEl.classList.add("is-swap");
+      setTimeout(() => { labelEl.textContent = btn.dataset.copyLabel || "Copy"; labelEl.classList.remove("is-swap"); }, cssMs("--copy-text", 180));
+    } else {
+      btn.setAttribute("aria-label", btn.dataset.copyAria || "Copy");
+    }
+    btn._copyTimer = null;
+  }, cssMs("--copy-revert", 1500));
 }
 
 function typeClass(type) {
@@ -128,7 +291,12 @@ async function api(path, options = {}) {
 }
 
 function showLogin(error) {
-  document.getElementById("app").hidden = true;
+  bootLoading = false;
+  const appEl = document.getElementById("app");
+  appEl.hidden = true;
+  appEl.classList.remove("is-loading", "has-boot-error");
+  const bootErr = document.getElementById("boot-error");
+  if (bootErr) bootErr.hidden = true;
   const view = document.getElementById("login-view");
   view.hidden = false;
   const err = document.getElementById("login-error");
@@ -136,6 +304,66 @@ function showLogin(error) {
   else { err.textContent = ""; err.hidden = true; }
   const input = document.getElementById("token-input");
   setTimeout(() => { if (!view.hidden) input.focus(); }, 0);
+}
+
+function showBootLoading() {
+  bootLoading = true;
+  tabIndicatorReady = false;
+  const appEl = document.getElementById("app");
+  appEl.classList.remove("has-boot-error", "is-revealed");
+  appEl.classList.add("is-loading");
+  const contentEl = document.querySelector(".content");
+  if (contentEl) contentEl.classList.remove("is-revealed");
+  const err = document.getElementById("boot-error");
+  if (err) err.hidden = true;
+  const addBtn = document.getElementById("add-btn");
+  if (addBtn) addBtn.disabled = true;
+  document.getElementById("brand-count").textContent = "";
+  document.getElementById("live-text").textContent = "Connecting…";
+  document.getElementById("table-foot-text").textContent = "Loading sources…";
+  document.getElementById("clear-filters").hidden = true;
+  document.getElementById("sources-panel").classList.remove("is-empty");
+  const ind = document.getElementById("tab-indicator");
+  if (ind) ind.style.opacity = "0";
+  document.getElementById("boot-status").textContent = "Loading sources…";
+  body.innerHTML = skeletonRowsHTML();
+}
+
+function revealContent() {
+  const contentEl = document.querySelector(".content");
+  if (!contentEl) return;
+  contentEl.classList.remove("is-revealed");
+  void contentEl.offsetWidth;
+  contentEl.classList.add("is-revealed");
+}
+
+function finishBootLoading() {
+  bootLoading = false;
+  const appEl = document.getElementById("app");
+  appEl.classList.remove("is-loading", "has-boot-error");
+  const err = document.getElementById("boot-error");
+  if (err) err.hidden = true;
+  const addBtn = document.getElementById("add-btn");
+  if (addBtn) addBtn.disabled = false;
+  document.getElementById("boot-status").textContent = "";
+}
+
+function showBootError(message) {
+  bootLoading = false;
+  const appEl = document.getElementById("app");
+  appEl.classList.remove("is-loading");
+  appEl.classList.add("has-boot-error");
+  body.innerHTML = "";
+  document.getElementById("boot-error-text").textContent = message || "The server didn’t answer.";
+  document.getElementById("boot-error").hidden = false;
+  document.getElementById("boot-status").textContent = "Couldn’t load sources.";
+  const addBtn = document.getElementById("add-btn");
+  if (addBtn) addBtn.disabled = false;
+  document.getElementById("live-text").textContent = "Offline";
+  requestAnimationFrame(() => {
+    const retry = document.getElementById("boot-retry-btn");
+    if (retry) retry.focus({ preventScroll: true });
+  });
 }
 
 function showApp() {
@@ -155,14 +383,14 @@ async function connect(ev) {
   const btn = document.getElementById("connect-btn");
   const errEl = document.getElementById("login-error");
   const t = input.value.trim();
-  if (!t) { errEl.textContent = "Token cannot be empty"; errEl.hidden = false; return; }
-  btn.disabled = true; btn.textContent = "Connecting…";
-  try {
+  if (!t) { errEl.textContent = "Token cannot be empty"; errEl.hidden = false; shake(errEl); return; }
+  errEl.hidden = true;
+  const res = await runWithLoading(btn, async () => {
     const resp = await fetch("/api/overview", { headers: { "Authorization": "Bearer " + t } });
     if (resp.status === 401) {
-      errEl.textContent = "Token rejected. Check the token and try again.";
-      errEl.hidden = false;
-      return;
+      const e = new Error("Token rejected. Check the token and try again.");
+      e.auth = true;
+      throw e;
     }
     if (!resp.ok) {
       const text = await resp.text();
@@ -171,15 +399,20 @@ async function connect(ev) {
     const data = await resp.json();
     localStorage.setItem(TOKEN_KEY, t);
     applyOverview(data);
+    finishBootLoading();
     showApp();
+    lastOverviewSig = overviewSignature(data);
     render();
+    revealContent();
+    lastLoadedAt = Date.now();
     startPolling();
     updateLive();
-  } catch (err) {
-    errEl.textContent = "Sign-in failed: " + err.message;
+  }, { showDone: false });
+  if (!res.ok && !res.skipped) {
+    const msg = res.error && res.error.auth ? res.error.message : "Sign-in failed: " + (res.error ? res.error.message : "unknown error");
+    errEl.textContent = msg;
     errEl.hidden = false;
-  } finally {
-    btn.disabled = false; btn.textContent = "Connect";
+    shake(errEl);
   }
 }
 
@@ -193,15 +426,27 @@ function logout() {
 
 let loadSeq = 0;
 async function loadAll(opts = {}) {
+  if (bootLoading) return false;
   const seq = ++loadSeq;
   try {
     const data = await api("/api/overview");
     if (!data) return false;
     if (seq !== loadSeq || !localStorage.getItem(TOKEN_KEY)) return false;
-    applyOverview(data);
+    const sig = overviewSignature(data);
+    const changed = sig !== lastOverviewSig;
+    lastOverviewSig = sig;
+    if (changed) {
+      applyOverview(data);
+      const appEl = document.getElementById("app");
+      if (appEl.classList.contains("has-boot-error")) {
+        finishBootLoading();
+        revealContent();
+        startPolling();
+      }
+      render();
+    }
     lastLoadedAt = Date.now();
     pollErrorShown = "";
-    render();
     updateLive();
     return true;
   } catch (err) {
@@ -227,6 +472,8 @@ function startPolling() {
 function updateLive() {
   const el = document.getElementById("live-text");
   if (!el) return;
+  if (bootLoading) return;
+  if (document.getElementById("app").classList.contains("has-boot-error")) return;
   if (!lastLoadedAt) { el.textContent = "Live"; return; }
   const sec = Math.max(0, Math.round((Date.now() - lastLoadedAt) / 1000));
   const rel = sec < 5 ? "just now" : sec < 60 ? sec + "s ago" : Math.round(sec / 60) + "m ago";
@@ -256,36 +503,43 @@ function counts() {
   return { all: sources.length, active, paused, errors };
 }
 function renderSummary() {
-  const active = sources.filter(s => isEnabled(s)).length;
+  const enabledSources = sources.filter(isEnabled);
+  const active = enabledSources.length;
   const paused = sources.length - active;
   const items = sources.reduce((sum, s) => sum + ((states[s.id] || {}).items_count || 0), 0);
-  const added = sources.reduce((sum, s) => sum + ((states[s.id] || {}).last_added || 0), 0);
-  const removed = sources.reduce((sum, s) => sum + ((states[s.id] || {}).last_removed || 0), 0);
-  const changed = sources.filter(s => { const st = states[s.id] || {}; return (st.last_added || 0) || (st.last_removed || 0); }).length;
+  const added = enabledSources.reduce((sum, s) => sum + ((states[s.id] || {}).last_added || 0), 0);
+  const removed = enabledSources.reduce((sum, s) => sum + ((states[s.id] || {}).last_removed || 0), 0);
+  const changed = enabledSources.filter(s => { const st = states[s.id] || {}; return (st.last_added || 0) || (st.last_removed || 0); }).length;
   const types = new Set(sources.map(s => s.type).filter(Boolean)).size;
   const errors = sources.filter(s => (states[s.id] || {}).last_error).length;
   document.getElementById("brand-count").textContent = plural(sources.length, "source");
-  document.getElementById("stat-active").textContent = active;
+  setStatNumber("stat-active", String(active), active);
   document.getElementById("stat-total").textContent = "/ " + sources.length + " total";
   document.getElementById("stat-paused").textContent = paused + " paused";
-  document.getElementById("stat-items").textContent = items.toLocaleString();
+  setStatNumber("stat-items", items.toLocaleString("en-US"), items);
   document.getElementById("stat-types").textContent = "across " + plural(types, "source type");
-  document.getElementById("stat-added").textContent = "+" + added;
-  document.getElementById("stat-removed").textContent = "−" + removed;
+  setStatNumber("stat-added", "+" + added, added);
+  setStatNumber("stat-removed", "−" + removed, removed);
   document.getElementById("stat-changed").textContent = plural(changed, "source") + " changed";
   const health = document.getElementById("stat-health");
   const healthLine = document.getElementById("stat-health-line");
-  if (errors === 0) {
+  if (!sources.length) {
+    health.textContent = "No sources";
+    health.className = "stat-value num";
+    healthLine.textContent = "Add a source to start checking";
+  } else if (errors === 0) {
     health.textContent = "All clear";
     health.className = "stat-value num ok";
-    healthLine.textContent = "0 errors · " + sources.length + " checked";
+    healthLine.textContent = "0 errors · " + plural(sources.length, "source");
   } else {
     health.textContent = errors === 1 ? "1 issue" : errors + " issues";
     health.className = "stat-value num danger";
-    healthLine.textContent = plural(errors, "error") + " · " + sources.length + " checked";
+    healthLine.textContent = plural(errors, "error") + " · " + plural(sources.length, "source");
   }
 }
+
 function renderTabs() {
+  if (bootLoading) return;
   const c = counts();
   $$(".tab", tabs).forEach(btn => {
     const f = btn.dataset.filter;
@@ -293,16 +547,26 @@ function renderTabs() {
     const count = btn.querySelector(".tab-count");
     if (count) count.textContent = c[f];
   });
-  requestAnimationFrame(updateTabIndicator);
+  const selected = tabs.querySelector('.tab[aria-selected="true"]');
+  const panel = document.getElementById("sources-panel");
+  if (selected && panel) panel.setAttribute("aria-labelledby", selected.id);
+  requestAnimationFrame(() => updateTabIndicator(true));
 }
-function updateTabIndicator() {
+function updateTabIndicator(animate = true) {
   const ind = document.getElementById("tab-indicator");
   if (!ind) return;
   const active = tabs.querySelector('.tab[aria-selected="true"]');
   if (!active) { ind.style.opacity = "0"; return; }
+  const snap = !animate || !tabIndicatorReady;
+  if (snap) ind.style.transition = "none";
   ind.style.opacity = "1";
   ind.style.width = active.offsetWidth + "px";
   ind.style.transform = "translateX(" + active.offsetLeft + "px)";
+  if (snap) {
+    void ind.offsetWidth;
+    ind.style.transition = "";
+    tabIndicatorReady = true;
+  }
 }
 
 function filteredSources() {
@@ -334,16 +598,18 @@ function changeHTML(src, st) {
     chips = '<span class="chip neutral">No change</span>';
   }
   const items = st.items_count || 0;
-  const sub = plural(items, "item") + ((added || removed) ? " · changed" : "");
+  const sub = plural(items, "item");
   return '<div class="change">' + chips + '</div><div class="change-sub">' + esc(sub) + "</div>";
 }
 
 function renderRows() {
+  if (bootLoading) return;
   const list = filteredSources();
+  const wrap = document.getElementById("sources-panel");
+  if (wrap) wrap.classList.toggle("is-empty", !sources.length);
   if (!sources.length) {
     body.innerHTML = '<tr class="empty-row"><td colspan="5"><div class="empty-state">' +
-      '<strong>No sources yet</strong><span>Add your first source to start watching for changes.</span>' +
-      '<button class="btn primary sm" data-action="add">Add source</button></div></td></tr>';
+      '<strong>No sources yet</strong><span>Add your first source to start watching for changes.</span></div></td></tr>';
     return;
   }
   if (!list.length) {
@@ -362,8 +628,7 @@ function renderRows() {
     const nxt = parseDate(st.next_run);
     const scheduleMain = !enabled ? "Paused" : (!nxt ? "—" : (nxt.getTime() <= Date.now() ? "due now" : relTime(st.next_run)));
     const scheduleSub = intervalLabel(src);
-    const runBtn = '<button class="btn sm run-btn" data-action="run"' + (isRunning ? " disabled" : "") + ">" +
-      (isRunning ? '<svg class="icon spin" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M20 11a8 8 0 1 0-2.3 6.1"/><path d="M20 4v7h-7"/></svg>Running…' : ICONS.play + "Run") + "</button>";
+    const runBtn = st.last_error ? "" : '<button class="btn sm run-btn loading-btn" data-action="run" data-state="' + (isRunning ? "loading" : "idle") + '"' + (isRunning ? ' aria-busy="true"' : "") + ">" + loadingBtnInner("Run") + "</button>";
     const toggleBtn = '<button class="btn sm" data-action="toggle" title="' + (enabled ? "Pause scheduled checks" : "Resume scheduled checks") + '"' + (isToggling ? " disabled" : "") + ">" +
       (enabled ? ICONS.pause + "Pause" : ICONS.play + "Resume") + "</button>";
     const deleteBtn = '<button class="icon-btn danger-icon" data-action="delete" aria-label="Delete ' + esc(src.name || src.id) + '" title="Delete source">' + ICONS.trash + "</button>";
@@ -371,7 +636,7 @@ function renderRows() {
       '<td class="cell-source"><div class="src">' +
         '<span class="type-icon ' + typeClass(src.type) + '">' + typeIcon(src.type) + "</span>" +
         '<div class="src-copy">' +
-          '<button class="src-name" data-action="view" title="Open details">' + esc(src.name || src.id) + "</button>" +
+          '<button class="src-name" data-action="view" title="' + esc((src.name || src.id) + " — open details") + '">' + esc(src.name || src.id) + "</button>" +
           '<div class="src-sub"><span class="id">' + esc(src.id) + '</span><span class="type-tag">' + esc(src.type || "—") + "</span>" +
           (src.url ? '<span class="src-url">' + esc(src.url) + "</span>" : "") + "</div>" +
         "</div></div></td>" +
@@ -383,13 +648,14 @@ function renderRows() {
     const errorRow = st.last_error ? '<tr class="error-row" data-id="' + esc(src.id) + '"><td colspan="5">' +
       '<div class="error-box">' + ICONS.warn +
       '<div><strong>Check failed' + (st.last_run ? " " + esc(relTime(st.last_run)) : "") + '</strong><span>' + esc(st.last_error) + "</span></div>" +
-      '<div class="error-actions"><button class="btn sm" data-action="run">Run again</button></div>' +
+      '<div class="error-actions"><button class="btn sm run-btn loading-btn" data-action="run" data-state="idle"' + (isRunning ? " disabled" : "") + ">" + loadingBtnInner("Run again") + "</button></div>" +
       "</div></td></tr>" : "";
     return row + errorRow;
   }).join("");
 }
 
 function renderTableFoot() {
+  if (bootLoading) return;
   const total = sources.length;
   const shown = filteredSources().length;
   const foot = document.getElementById("table-foot-text");
@@ -401,10 +667,13 @@ function renderTableFoot() {
 
 function render() {
   if (document.getElementById("app").hidden) return;
+  if (bootLoading) return;
+  const focus = captureBodyFocus();
   renderSummary();
   renderTabs();
   renderRows();
   renderTableFoot();
+  restoreBodyFocus(focus);
 }
 
 /* ---------- toasts ---------- */
@@ -422,7 +691,7 @@ function toast(opts) {
   const remove = () => {
     if (el.classList.contains("hide")) return;
     el.classList.add("hide");
-    setTimeout(() => el.remove(), 200);
+    setTimeout(() => el.remove(), cssMs("--toast-close", 250) + 20);
   };
   let timer = null;
   const arm = () => { clearTimeout(timer); timer = setTimeout(remove, opts.timeout || 5500); };
@@ -438,7 +707,7 @@ function toast(opts) {
 }
 
 /* ---------- clipboard ---------- */
-async function copyText(text, label) {
+async function copyText(text, label, btn) {
   if (!text) return;
   try {
     if (navigator.clipboard && window.isSecureContext) await navigator.clipboard.writeText(text);
@@ -449,6 +718,7 @@ async function copyText(text, label) {
       try { document.execCommand("copy"); } catch (_) {}
       ta.remove();
     }
+    showCopied(btn || null);
     toast({ kind: "ok", title: label || "Copied to clipboard", timeout: 2500 });
   } catch (err) {
     toast({ kind: "err", title: "Couldn’t copy", body: String(err && err.message ? err.message : err) });
@@ -473,26 +743,46 @@ confirmDialog.addEventListener("close", () => {
 });
 
 /* ---------- source actions ---------- */
-async function runSource(id) {
+function setRowStatus(id, runningNow) {
+  const row = Array.from(body.querySelectorAll("tr.row[data-id]")).find(r => r.dataset.id === id);
+  if (!row) return;
+  const cell = row.querySelector(".cell-status");
+  if (!cell) return;
+  if (runningNow) {
+    cell.innerHTML = pillHTML({ key: "running", label: "Running…", cls: "run" });
+  } else {
+    const src = sources.find(s => s.id === id) || { id };
+    cell.innerHTML = pillHTML(statusOf(src, states[id] || {}));
+  }
+}
+
+async function runSource(id, btn) {
   if (running.has(id)) return;
   const src = sources.find(s => s.id === id);
   if (!src) return;
+  const target = btn || Array.from(document.querySelectorAll("#sources-body .run-btn")).find(b => {
+    const row = b.closest("tr[data-id]");
+    return row && row.dataset.id === id && b.offsetParent !== null;
+  });
+  if (target && target.getAttribute("aria-busy") === "true") return;
   running.add(id);
-  render();
-  try {
-    const res = await api("/api/sources/" + encodeURIComponent(id) + "/run", { method: "POST" });
-    if (res === null) { running.delete(id); render(); return; }
-    setTimeout(async () => {
-      running.delete(id);
-      await loadAll({ silent: true });
-      render();
-      toast({ kind: "ok", title: "Check triggered", body: src.name || id, timeout: 3200 });
-    }, 900);
-  } catch (err) {
-    running.delete(id);
+  setRowStatus(id, true);
+  const res = await runWithLoading(target, async () => {
+    const out = await api("/api/sources/" + encodeURIComponent(id) + "/run", { method: "POST" });
+    if (out === null) throw new Error("Signed out");
+    await sleep(700);
+  }, { showDone: true, doneHold: 1000 });
+  running.delete(id);
+  if (!res.ok && !res.skipped) {
+    toast({ kind: "err", title: "Couldn’t run source", body: res.error && res.error.message ? res.error.message : "Request failed" });
+    await loadAll({ silent: true });
     render();
-    toast({ kind: "err", title: "Couldn’t run source", body: err.message });
+    return;
   }
+  if (res.skipped) { render(); return; }
+  await loadAll({ silent: true });
+  render();
+  toast({ kind: "ok", title: "Check triggered", body: src.name || id, timeout: 3200 });
 }
 
 async function toggleEnabled(id) {
@@ -555,30 +845,58 @@ async function performDelete(src) {
 }
 
 /* ---------- modal helpers ---------- */
+function setBackgroundInert(on) {
+  const appEl = document.getElementById("app");
+  const loginEl = document.getElementById("login-view");
+  if ("inert" in appEl) {
+    appEl.inert = on;
+    if (loginEl) loginEl.inert = on;
+  } else if (on) {
+    appEl.setAttribute("aria-hidden", "true");
+  } else {
+    appEl.removeAttribute("aria-hidden");
+  }
+  document.body.classList.toggle("modal-open", on);
+}
 function showDrawer(html, mode) {
+  if (drawerCloseTimer) { clearTimeout(drawerCloseTimer); drawerCloseTimer = null; }
   lastFocus = document.activeElement;
   drawerContent.innerHTML = html;
   drawerMode = mode;
   drawer.classList.toggle("narrow", !!(mode && (mode.type === "settings" || (mode.type === "source" && !mode.id))));
+  drawer.classList.remove("is-closing");
   drawer.classList.add("open");
   drawer.setAttribute("aria-hidden", "false");
   backdrop.classList.add("open");
+  setBackgroundInert(true);
   requestAnimationFrame(() => {
     const bodyEl = drawerContent.querySelector(".drawer-body");
     if (bodyEl) bodyEl.scrollTop = 0;
-    const close = drawerContent.querySelector(".drawer-close");
-    if (close) close.focus({ preventScroll: true });
+    const target = drawerContent.querySelector("[data-autofocus]") || drawerContent.querySelector(".drawer-close") || drawerContent.querySelector('button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])');
+    if (target) target.focus({ preventScroll: true });
   });
 }
 function closeDrawer() {
-  if (!drawer.classList.contains("open")) return;
+  if (!drawer.classList.contains("open") && !drawer.classList.contains("is-closing")) return;
   contentRequestSeq++;
+  const wasOpen = drawer.classList.contains("open");
   drawer.classList.remove("open");
-  drawer.setAttribute("aria-hidden", "true");
+  if (wasOpen) drawer.classList.add("is-closing");
   backdrop.classList.remove("open");
   drawerMode = null;
   currentContentItems = [];
-  if (lastFocus && typeof lastFocus.focus === "function" && lastFocus.isConnected) lastFocus.focus({ preventScroll: true });
+  setBackgroundInert(false);
+  const toFocus = lastFocus;
+  lastFocus = null;
+  if (toFocus && typeof toFocus.focus === "function" && toFocus.isConnected) toFocus.focus({ preventScroll: true });
+  if (drawerCloseTimer) clearTimeout(drawerCloseTimer);
+  drawerCloseTimer = setTimeout(() => {
+    drawerCloseTimer = null;
+    if (!drawer.classList.contains("open")) {
+      drawer.classList.remove("is-closing");
+      drawer.setAttribute("aria-hidden", "true");
+    }
+  }, cssMs("--modal-close-dur", 150) + 30);
 }
 backdrop.addEventListener("click", closeDrawer);
 
@@ -595,14 +913,15 @@ function buildContentPreview(src, c, loadError) {
   }
   if (loadError) {
     html += '<div class="error-box">' + ICONS.warn +
-      '<div><strong>Couldn’t load current content</strong><span>' + esc(loadError) + "</span></div></div>";
+      '<div><strong>Couldn’t load current content</strong><span>' + esc(loadError) + "</span></div>" +
+      '<div class="error-actions"><button type="button" class="btn sm" data-daction="reload-content">Try again</button></div></div>';
     return html;
   }
   const t = src.type;
   if (t === "json_value") {
     const value = (c && c.value) || "";
     drawerCopyValue = value;
-    html += '<div class="value-card"><div class="value-head"><span class="mini-label">Current value</span><button type="button" class="btn sm ghost" data-daction="copy-value">' + ICONS.copy + 'Copy</button></div>' +
+    html += '<div class="value-card"><div class="value-head"><span class="mini-label">Current value</span><button type="button" class="btn sm ghost copy-btn" data-daction="copy-value">' + copyBtnInner("Copy") + '</button></div>' +
       '<div class="value-text">' + esc(value || "(empty)") + "</div>" +
       '<div class="value-meta">Path: ' + esc(src.path || "?") + "</div></div>" +
       '<p class="hint">Single-value source. A notification fires with the old → new value whenever this changes.</p>';
@@ -612,20 +931,20 @@ function buildContentPreview(src, c, loadError) {
     const m = /Step (\d+) of (\d+) \((\d+)%\)/.exec(value);
     if (m) {
       const step = Number(m[1]), of = Number(m[2]), pct = Number(m[3]);
-      html += '<div class="value-card"><div class="value-head"><span class="mini-label">Shipment status</span><button type="button" class="btn sm ghost" data-daction="copy-value">' + ICONS.copy + 'Copy</button></div>' +
+      html += '<div class="value-card"><div class="value-head"><span class="mini-label">Shipment status</span><button type="button" class="btn sm ghost copy-btn" data-daction="copy-value">' + copyBtnInner("Copy") + '</button></div>' +
         '<div class="value-text small">' + esc(value) + "</div>" +
         '<div class="progress" aria-label="' + pct + '% along"><span style="width:' + Math.max(0, Math.min(100, pct)) + '%"></span></div>' +
         '<div class="value-meta">Step ' + step + " of " + of + " · " + pct + "%</div></div>" +
         '<p class="hint">A notification fires when the status or progress changes.</p>';
     } else {
-      html += '<div class="value-card"><div class="value-head"><span class="mini-label">Amazon value</span><button type="button" class="btn sm ghost" data-daction="copy-value">' + ICONS.copy + 'Copy</button></div>' +
+      html += '<div class="value-card"><div class="value-head"><span class="mini-label">Amazon value</span><button type="button" class="btn sm ghost copy-btn" data-daction="copy-value">' + copyBtnInner("Copy") + '</button></div>' +
         '<div class="value-text small">' + esc(value || "(no content yet)") + "</div></div>" +
         '<p class="hint">Amazon shipment/product page. A notification fires when the status or availability changes.</p>';
     }
   } else if (t === "page_llm") {
     const value = (c && c.value) || "";
     drawerCopyValue = value;
-    html += '<div class="value-card"><div class="value-head"><span class="mini-label">Watched page text</span><button type="button" class="btn sm ghost" data-daction="copy-value">' + ICONS.copy + 'Copy</button></div>' +
+    html += '<div class="value-card"><div class="value-head"><span class="mini-label">Watched page text</span><button type="button" class="btn sm ghost copy-btn" data-daction="copy-value">' + copyBtnInner("Copy") + '</button></div>' +
       '<pre class="page-text">' + esc(value || "(no content yet — first run hasn’t completed)") + "</pre>" +
       '<div class="value-meta">Selector: ' + esc(src.selector || "main") + " · summarized on change</div></div>" +
       '<p class="hint">On change, the LLM summarizes old vs new into a 2–3 sentence notification. Boilerplate-only edits stay quiet.</p>';
@@ -645,7 +964,7 @@ function buildContentPreview(src, c, loadError) {
     }
     const fp = (c && c.items && c.items[0] && c.items[0].id) || "(none)";
     drawerCopyValue = fp;
-    html += '<div class="fingerprint"><span class="mini-label">Fingerprint</span><code>' + esc(fp) + '</code><button type="button" class="btn sm ghost" data-daction="copy-value" aria-label="Copy fingerprint">' + ICONS.copy + "</button></div>" +
+    html += '<div class="fingerprint"><span class="mini-label">Fingerprint</span><code>' + esc(fp) + '</code><button type="button" class="btn sm ghost copy-btn copy-only" data-daction="copy-value" aria-label="Copy fingerprint">' + copyBtnInner("") + "</button></div>" +
       '<p class="hint">The git blob SHA is the diff key — a notification fires when the file content changes.</p>';
   } else {
     const items = (c && Array.isArray(c.items)) ? c.items : [];
@@ -679,7 +998,8 @@ function renderContentList() {
     listEl.innerHTML = '<div class="mini-empty">No items match “' + esc(q) + "”.</div>";
     return;
   }
-  countEl.textContent = q ? (matches.length + " of " + total + " items") : (total + " items" + (total > limit ? " · showing first " + limit + " · type to filter" : ""));
+  const itemWord = total === 1 ? "item" : "items";
+  countEl.textContent = q ? (matches.length + " of " + total + " " + itemWord) : (total + " " + itemWord + (total > limit ? " · showing first " + limit + " · type to filter" : ""));
   listEl.innerHTML = shown.map((it, i) =>
     '<div class="mini-item" title="' + esc(it.title || it.id || "") + '">' +
     '<span class="idx">' + String(i + 1).padStart(2, "0") + "</span>" +
@@ -744,26 +1064,26 @@ function typeFieldsHTML(type, values) {
 }
 function sourceFormFieldsHTML(s, isEdit) {
   const typeOptions = TYPE_OPTIONS.map(([v, label]) => '<option value="' + esc(v) + '"' + ((s.type || "json") === v ? " selected" : "") + ">" + esc(label) + "</option>").join("");
-  return '<div class="form-error" id="form-error" hidden></div>' +
-    '<section class="form-section"><h4>Basics</h4>' +
-      '<label class="field">Name<input id="f-name" value="' + esc(s.name || "") + '" placeholder="Human-friendly name" autocomplete="off"></label>' +
+  return '<div class="form-error" id="form-error" role="alert" hidden></div>' +
+    '<section class="form-section"><h3>Basics</h3>' +
+      '<label class="field">Name<input id="f-name" value="' + esc(s.name || "") + '" placeholder="Human-friendly name" autocomplete="off"' + (isEdit ? "" : " data-autofocus") + "></label>" +
       '<label class="field">ID<input id="f-id" value="' + esc(s.id || "") + '" placeholder="stable-url-safe-slug" autocomplete="off" spellcheck="false"' + (isEdit ? " readonly" : "") + "></label>" +
       '<label class="field">Type<select id="f-type">' + typeOptions + "</select></label>" +
       '<label class="field">URL<input id="f-url" value="' + esc(s.url || "") + '" placeholder="https://example.com/page" autocomplete="off" spellcheck="false"></label>' +
       '<p class="hint">Placeholders: <code>{{.UnixMilli}}</code> <code>{{.Unix}}</code> <code>{{.ISO}}</code> <code>{{.Date}}</code> <code>{{.UUID}}</code></p>' +
     "</section>" +
-    '<section class="form-section"><h4>Routing &amp; schedule</h4>' +
+    '<section class="form-section"><h3>Routing &amp; schedule</h3>' +
       '<label class="field">Link<input id="f-link" value="' + esc(s.link || "") + '" placeholder="static click target for notifications" autocomplete="off" spellcheck="false"></label>' +
       '<label class="field">ntfy topic<input id="f-topic" value="' + esc(s.topic || "") + '" placeholder="blank = global topic" autocomplete="off"></label>' +
       '<label class="field">Interval<input id="f-interval" value="' + esc(s.check_interval || "") + '" placeholder="e.g. 30m or 0 */6 * * * (blank = global default)" autocomplete="off"></label>' +
       '<p class="hint">Accepts a duration (<code>30m</code>, <code>1h</code>) or a 5-field cron expression (<code>0 */6 * * *</code>).</p>' +
     "</section>" +
-    '<section class="form-section"><h4>Behavior</h4>' +
+    '<section class="form-section"><h3>Behavior</h3>' +
       '<label class="check-field"><input type="checkbox" id="f-enabled"' + (isEnabled(s) ? " checked" : "") + "><span>Enabled<small>Include this source in scheduled checks</small></span></label>" +
       '<label class="check-field"><input type="checkbox" id="f-ignore"' + (s.ignore_removals ? " checked" : "") + "><span>Ignore removals<small>Removal-only diffs stay quiet; mixed diffs notify additions only</small></span></label>" +
       '<label class="check-field"><input type="checkbox" id="f-hide"' + (s.hide_source ? " checked" : "") + "><span>Hide source URL<small>Omit the Source: &lt;url&gt; trailer from notification bodies</small></span></label>" +
     "</section>" +
-    '<section class="form-section"><h4>Type-specific fields</h4><div id="type-fields">' + typeFieldsHTML(s.type || "json", s) + "</div></section>";
+    '<section class="form-section"><h3>Type-specific fields</h3><div id="type-fields">' + typeFieldsHTML(s.type || "json", s) + "</div></section>";
 }
 function collectSourceForm(existing) {
   const val = id => (document.getElementById(id)?.value || "").trim();
@@ -808,37 +1128,45 @@ function attachSourceForm(existing) {
       document.getElementById("type-fields").innerHTML = typeFieldsHTML(newType, values);
     }
   });
+  form.addEventListener("input", (e) => {
+    const t = e.target;
+    if (t && t.matches && t.matches("input, select, textarea")) t.removeAttribute("aria-invalid");
+  });
   form.addEventListener("submit", async (e) => {
     e.preventDefault();
     const errEl = document.getElementById("form-error");
     const submitBtn = document.querySelector('button[form="source-form"]');
-    const fail = (msg) => {
+    if (submitBtn && submitBtn.getAttribute("aria-busy") === "true") return;
+    const fail = (msg, field) => {
       errEl.textContent = msg; errEl.hidden = false;
       errEl.scrollIntoView({ block: "center" });
+      shake(errEl);
+      if (field) { field.setAttribute("aria-invalid", "true"); shake(field); }
       toast({ kind: "err", title: "Couldn’t save source", body: msg });
     };
     const data = collectSourceForm(existing);
-    if (!data.id) return fail("ID is required.");
-    if (!isEdit && sources.some(x => x.id === data.id)) return fail("A source with ID “" + data.id + "” already exists.");
+    if (!data.id) return fail("ID is required.", document.getElementById("f-id"));
+    if (!isEdit && sources.some(x => x.id === data.id)) return fail("A source with ID “" + data.id + "” already exists.", document.getElementById("f-id"));
     errEl.hidden = true;
-    if (submitBtn) { submitBtn.disabled = true; submitBtn.textContent = "Saving…"; }
-    try {
-      const res = isEdit
+    const res = await runWithLoading(submitBtn, async () => {
+      const out = isEdit
         ? await api("/api/sources/" + encodeURIComponent(existing.id), { method: "PUT", body: JSON.stringify(data) })
         : await api("/api/sources", { method: "POST", body: JSON.stringify(data) });
-      if (res === null && !localStorage.getItem(TOKEN_KEY)) return;
-      closeDrawer();
-      await loadAll({ silent: true });
-      render();
-      toast({
-        kind: "ok", title: isEdit ? "Source saved" : "Source added", body: data.name || data.id,
-        actionLabel: "Open", onAction: () => openSourceModal(data.id)
-      });
-    } catch (err) {
-      fail(err.message);
-    } finally {
-      if (submitBtn && submitBtn.isConnected) { submitBtn.disabled = false; submitBtn.textContent = isEdit ? "Save changes" : "Add source"; }
+      if (out === null) throw new Error("Signed out or request failed.");
+    }, { showDone: false });
+    if (!res.ok) {
+      if (res.skipped) return;
+      if (document.getElementById("app").hidden) return;
+      fail(res.error && res.error.message ? res.error.message : "Save failed.");
+      return;
     }
+    closeDrawer();
+    await loadAll({ silent: true });
+    render();
+    toast({
+      kind: "ok", title: isEdit ? "Source saved" : "Source added", body: data.name || data.id,
+      actionLabel: "Open", onAction: () => openSourceModal(data.id)
+    });
   });
 }
 
@@ -855,34 +1183,31 @@ async function openSourceModal(id) {
   if (isEdit) {
     const t = src.type;
     const previewTitle = ["json_value", "amazon", "page_llm"].includes(t) ? "Current value" : (t === "github_file" ? "Current file" : "Current content");
-    bodyHtml += '<section class="content-preview"><h4 class="modal-section-title">' + previewTitle + '</h4>' +
-      '<div id="preview-body"><p class="hint">Loading current content…</p></div></section>' +
+    bodyHtml += '<section class="content-preview"><h3 class="modal-section-title">' + previewTitle + '</h3>' +
+      '<div id="preview-body">' + previewSkeletonHTML() + '</div></section>' +
       '<div class="modal-divider"></div>';
   }
-  bodyHtml += '<h4 class="modal-section-title">' + (isEdit ? "Settings" : "New source settings") + "</h4>" +
+  bodyHtml += '<h3 class="modal-section-title">' + (isEdit ? "Settings" : "New source settings") + "</h3>" +
     '<form id="source-form" novalidate>' + sourceFormFieldsHTML(s, isEdit) + "</form>";
   const meta = isEdit
     ? esc(src.type || "—") + " · " + esc(src.id) + " · last run " + esc(st.last_run ? relTime(st.last_run) : "never") + " · " + esc(plural(st.items_count || 0, "item"))
     : "New entry in config.toml";
   const title = isEdit ? esc(src.name || src.id) : "Add source";
   const headerIcon = isEdit ? typeIconBig(src.type) : "";
-  const html = '<div class="drawer-head">' + headerIcon + '<div><div class="drawer-title" id="drawer-title">' + title + "</div>" +
+  const html = '<div class="drawer-head">' + headerIcon + '<div><h2 class="drawer-title" id="drawer-title">' + title + "</h2>" +
     '<div class="drawer-meta">' + meta + "</div></div>" +
     '<button type="button" class="icon-btn drawer-close" data-daction="close-drawer" aria-label="Close">' + ICONS.close + "</button></div>" +
     '<div class="drawer-body">' + bodyHtml + "</div>" +
     '<div class="drawer-footer"><button type="button" class="btn" data-daction="close-drawer">Cancel</button>' +
-    '<button type="submit" form="source-form" class="btn primary">' + (isEdit ? "Save changes" : "Add source") + "</button></div>";
+    '<button type="submit" form="source-form" class="btn primary loading-btn" data-state="idle">' + loadingBtnInner(isEdit ? "Save changes" : "Add source") + "</button></div>";
   showDrawer(html, { type: "source", id: isEdit ? src.id : null });
   attachSourceForm(src || null);
-  if (isEdit) {
-    fetchContentForModal(src, ++contentRequestSeq);
-  } else {
-    const nameEl = document.getElementById("f-name");
-    if (nameEl) nameEl.focus({ preventScroll: true });
-  }
+  if (isEdit) fetchContentForModal(src, ++contentRequestSeq);
 }
 
 async function fetchContentForModal(src, seq) {
+  const initial = document.getElementById("preview-body");
+  if (initial && !initial.querySelector(".preview-skel")) initial.innerHTML = previewSkeletonHTML();
   try {
     const data = await api("/api/sources/" + encodeURIComponent(src.id) + "/content");
     if (seq !== contentRequestSeq) return;
@@ -891,6 +1216,13 @@ async function fetchContentForModal(src, seq) {
     const previewBody = document.getElementById("preview-body");
     if (!previewBody) return;
     previewBody.innerHTML = buildContentPreview(src, data, null);
+    previewBody.classList.remove("is-revealing");
+    void previewBody.offsetWidth;
+    previewBody.classList.add("is-revealing");
+    if (!drawer.contains(document.activeElement)) {
+      const close = drawerContent.querySelector(".drawer-close");
+      if (close) close.focus({ preventScroll: true });
+    }
     if (document.getElementById("content-list")) renderContentList();
   } catch (err) {
     if (seq !== contentRequestSeq) return;
@@ -904,22 +1236,22 @@ async function fetchContentForModal(src, seq) {
 function openSettingsDrawer() {
   rotatedToken = "";
   const c = config;
-  const html = '<div class="drawer-head"><div><div class="drawer-title" id="drawer-title">Settings</div><div class="drawer-meta">ntfy, defaults, LLM and web security</div></div>' +
+  const html = '<div class="drawer-head"><div><h2 class="drawer-title" id="drawer-title">Settings</h2><div class="drawer-meta">ntfy, defaults, LLM and web security</div></div>' +
     '<button type="button" class="icon-btn drawer-close" data-daction="close-drawer" aria-label="Close">' + ICONS.close + "</button></div>" +
     '<div class="drawer-body">' +
       '<form id="settings-form" novalidate>' +
-      '<div class="form-error" id="settings-error" hidden></div>' +
-      '<section class="form-section"><h4>Notifications</h4>' +
+      '<div class="form-error" id="settings-error" role="alert" hidden></div>' +
+      '<section class="form-section"><h3>Notifications</h3>' +
         '<label class="field">ntfy server<input id="s-server" value="' + esc(c.ntfy?.server || "") + '" placeholder="https://ntfy.sh" autocomplete="off" spellcheck="false"></label>' +
         '<label class="field">ntfy topic<input id="s-topic" value="' + esc(c.ntfy?.topic || "") + '" placeholder="global topic" autocomplete="off" spellcheck="false"></label>' +
         '<p class="hint">Per-source <code>topic</code> overrides route only that source to a different channel; the server stays the same.</p>' +
       "</section>" +
-      '<section class="form-section"><h4>Defaults</h4>' +
+      '<section class="form-section"><h3>Defaults</h3>' +
         '<label class="field">Default interval<input id="s-interval" value="' + esc(c.check?.interval || "") + '" placeholder="e.g. 1h" autocomplete="off"></label>' +
         '<label class="field">Web listen address<input id="s-listen" value="' + esc(c.web?.listen || "") + '" placeholder="127.0.0.1:8765" autocomplete="off" spellcheck="false"></label>' +
         '<p class="hint">Token and listen changes take effect on save. Other ntfy changes apply on the next config reload.</p>' +
       "</section>" +
-      '<section class="form-section"><h4>LLM summarizer <span class="mini-label">page_llm sources</span></h4>' +
+      '<section class="form-section"><h3>LLM summarizer <span class="mini-label">page_llm sources</span></h3>' +
         '<label class="field">Provider<input id="s-llm-provider" value="' + esc(c.llm?.provider || "") + '" placeholder="openai, anthropic, or responses" autocomplete="off"></label>' +
         '<label class="field">Server<input id="s-llm-server" value="' + esc(c.llm?.server || "") + '" placeholder="https://opencode.ai/zen/go/v1" autocomplete="off" spellcheck="false"></label>' +
         '<label class="field">Model<input id="s-llm-model" value="' + esc(c.llm?.model || "") + '" placeholder="e.g. glm-5.3-flash" autocomplete="off"></label>' +
@@ -928,16 +1260,16 @@ function openSettingsDrawer() {
         '<label class="field">API key path<input id="s-llm-path" value="' + esc(c.llm?.api_key_path || "") + '" placeholder="e.g. opencode-go.key" autocomplete="off" spellcheck="false"></label>' +
         '<p class="hint">The key itself is never stored in config.toml — only the env var name / file path.</p>' +
       "</section>" +
-      '<section class="form-section"><h4>Web security</h4>' +
+      '<section class="form-section"><h3>Web security</h3>' +
         '<label class="field">Web token<input id="s-token" type="password" value="" placeholder="leave blank to keep current token" autocomplete="new-password"></label>' +
         '<div><button type="button" class="btn" id="rotate-token-btn">Rotate token</button> <span class="hint">Generates a new random token, writes it to config.toml and updates this browser.</span></div>' +
         '<div class="token-box" id="token-box" hidden><span class="mini-label">New token — copy it now</span>' +
-          '<div class="token-box-row"><code id="rotated-token"></code><button type="button" class="btn sm" id="copy-token-btn">Copy</button></div></div>' +
+          '<div class="token-box-row"><code id="rotated-token"></code><button type="button" class="btn sm copy-btn" id="copy-token-btn">' + copyBtnInner("Copy") + '</button></div></div>' +
       "</section>" +
       "</form>" +
     "</div>" +
     '<div class="drawer-footer"><button type="button" class="btn" data-daction="close-drawer">Cancel</button>' +
-    '<button type="submit" form="settings-form" class="btn primary">Save settings</button></div>';
+    '<button type="submit" form="settings-form" class="btn primary loading-btn" data-state="idle">' + loadingBtnInner("Save settings") + '</button></div>';
   showDrawer(html, { type: "settings" });
   const form = document.getElementById("settings-form");
   document.getElementById("rotate-token-btn").addEventListener("click", () => {
@@ -948,11 +1280,12 @@ function openSettingsDrawer() {
       onConfirm: rotateToken
     });
   });
-  document.getElementById("copy-token-btn").addEventListener("click", () => copyText(rotatedToken, "Token copied"));
+  document.getElementById("copy-token-btn").addEventListener("click", (e) => copyText(rotatedToken, "Token copied", e.currentTarget));
   form.addEventListener("submit", async (e) => {
     e.preventDefault();
     const errEl = document.getElementById("settings-error");
     const submitBtn = document.querySelector('button[form="settings-form"]');
+    if (submitBtn && submitBtn.getAttribute("aria-busy") === "true") return;
     const val = id => (document.getElementById(id)?.value || "").trim();
     const body = {
       ntfy: { server: val("s-server"), topic: val("s-topic") },
@@ -966,22 +1299,25 @@ function openSettingsDrawer() {
     const token = val("s-token");
     if (token) body.web.token = token;
     errEl.hidden = true;
-    if (submitBtn) { submitBtn.disabled = true; submitBtn.textContent = "Saving…"; }
-    try {
-      const res = await api("/api/settings", { method: "PUT", body: JSON.stringify(body) });
-      if (res === null && !localStorage.getItem(TOKEN_KEY)) return;
+    const res = await runWithLoading(submitBtn, async () => {
+      const out = await api("/api/settings", { method: "PUT", body: JSON.stringify(body) });
+      if (out === null) throw new Error("Signed out or request failed.");
       if (token) localStorage.setItem(TOKEN_KEY, token);
-      closeDrawer();
-      await loadAll({ silent: true });
-      render();
-      toast({ kind: "ok", title: "Settings saved", body: "Changes applied to the running daemon." });
-    } catch (err) {
-      errEl.textContent = err.message; errEl.hidden = false;
+    }, { showDone: false });
+    if (!res.ok) {
+      if (res.skipped) return;
+      if (document.getElementById("app").hidden) return;
+      const msg = res.error && res.error.message ? res.error.message : "Save failed.";
+      errEl.textContent = msg; errEl.hidden = false;
       errEl.scrollIntoView({ block: "center" });
-      toast({ kind: "err", title: "Couldn’t save settings", body: err.message });
-    } finally {
-      if (submitBtn && submitBtn.isConnected) { submitBtn.disabled = false; submitBtn.textContent = "Save settings"; }
+      shake(errEl);
+      toast({ kind: "err", title: "Couldn’t save settings", body: msg });
+      return;
     }
+    closeDrawer();
+    await loadAll({ silent: true });
+    render();
+    toast({ kind: "ok", title: "Settings saved", body: "Changes applied to the running daemon." });
   });
 }
 
@@ -1013,7 +1349,7 @@ body.addEventListener("click", (e) => {
   const action = actionEl.dataset.action;
   const id = actionEl.closest("tr[data-id]")?.dataset.id || row?.dataset.id;
   if (action === "view" && id) openSourceModal(id);
-  else if (action === "run" && id) runSource(id);
+  else if (action === "run" && id) runSource(id, actionEl);
   else if (action === "toggle" && id) toggleEnabled(id);
   else if (action === "delete" && id) { const src = sources.find(s => s.id === id); if (src) confirmDelete(src); }
   else if (action === "add") openSourceModal(null);
@@ -1027,12 +1363,12 @@ tabs.addEventListener("click", (e) => {
   renderTabs(); renderRows(); renderTableFoot();
 });
 tabs.addEventListener("keydown", (e) => {
-  if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+  if (e.key !== "ArrowLeft" && e.key !== "ArrowRight" && e.key !== "Home" && e.key !== "End") return;
   const btn = e.target.closest(".tab"); if (!btn) return;
   e.preventDefault();
   const list = $$(".tab", tabs);
   const i = list.indexOf(btn);
-  const next = list[(i + (e.key === "ArrowRight" ? 1 : list.length - 1)) % list.length];
+  const next = e.key === "Home" ? list[0] : e.key === "End" ? list[list.length - 1] : list[(i + (e.key === "ArrowRight" ? 1 : list.length - 1)) % list.length];
   next.focus(); filter = next.dataset.filter; renderTabs(); renderRows(); renderTableFoot();
 });
 
@@ -1041,11 +1377,23 @@ drawerContent.addEventListener("click", (e) => {
   if (!btn) return;
   const action = btn.dataset.daction;
   if (action === "close-drawer") closeDrawer();
-  else if (action === "copy-value") copyText(drawerCopyValue, "Copied to clipboard");
-  else if (action === "drawer-run") {
+  else if (action === "copy-value") copyText(drawerCopyValue, "Copied to clipboard", btn);
+  else if (action === "reload-content") {
+    const src = sources.find(s => s.id === (drawerMode && drawerMode.id));
+    if (!src) return;
+    const pb = document.getElementById("preview-body");
+    if (pb) pb.innerHTML = previewSkeletonHTML();
+    fetchContentForModal(src, ++contentRequestSeq);
+  } else if (action === "drawer-run") {
     const id = drawerMode && drawerMode.id;
     closeDrawer();
-    if (id) runSource(id);
+    if (id) {
+      const target = Array.from(document.querySelectorAll("#sources-body .run-btn")).find(b => {
+        const row = b.closest("tr[data-id]");
+        return row && row.dataset.id === id && b.offsetParent !== null;
+      });
+      runSource(id, target);
+    }
   }
 });
 drawerContent.addEventListener("input", (e) => {
@@ -1058,22 +1406,28 @@ document.getElementById("theme-btn").addEventListener("click", () => {
   root.dataset.theme = next;
   try { localStorage.setItem(THEME_KEY, next); } catch (_) {}
 });
-document.getElementById("refresh-btn").addEventListener("click", async () => {
+document.getElementById("refresh-btn").addEventListener("click", async (e) => {
   const icon = document.getElementById("refresh-icon");
+  const btn = e.currentTarget;
   if (icon.classList.contains("spin")) return;
   icon.classList.add("spin");
+  btn.setAttribute("aria-busy", "true");
   try {
     const ok = await loadAll();
     if (ok) toast({ kind: "ok", title: "Refreshed", body: plural(sources.length, "source") + " checked", timeout: 2600 });
   } finally {
     icon.classList.remove("spin");
+    btn.removeAttribute("aria-busy");
   }
 });
 document.getElementById("settings-btn").addEventListener("click", openSettingsDrawer);
 document.getElementById("add-btn").addEventListener("click", () => openSourceModal(null));
 document.getElementById("logout-btn").addEventListener("click", logout);
 document.getElementById("login-form").addEventListener("submit", connect);
-window.addEventListener("resize", updateTabIndicator);
+document.getElementById("boot-retry-btn").addEventListener("click", () => { if (!bootLoading) bootLoad(); });
+document.getElementById("boot-logout-btn").addEventListener("click", logout);
+window.addEventListener("resize", () => updateTabIndicator(false));
+document.addEventListener("touchstart", () => {}, { passive: true });
 
 /* ---------- keyboard ---------- */
 document.addEventListener("keydown", (e) => {
@@ -1097,6 +1451,7 @@ document.addEventListener("keydown", (e) => {
       .filter(el => !el.disabled && el.offsetParent !== null);
     if (!focusables.length) return;
     const first = focusables[0], last = focusables[focusables.length - 1];
+    if (!drawer.contains(document.activeElement)) { e.preventDefault(); first.focus(); return; }
     if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
     else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
   }
@@ -1104,10 +1459,42 @@ document.addEventListener("keydown", (e) => {
 
 /* ---------- boot ---------- */
 function initTheme() {
+  const media = window.matchMedia ? window.matchMedia("(prefers-color-scheme: light)") : null;
+  const preferred = () => {
+    try {
+      const stored = localStorage.getItem(THEME_KEY);
+      if (stored === "light" || stored === "dark") return stored;
+    } catch (_) {}
+    return media && media.matches ? "light" : "dark";
+  };
+  document.documentElement.dataset.theme = preferred();
+  if (media) {
+    const onChange = () => {
+      try { if (localStorage.getItem(THEME_KEY)) return; } catch (_) { return; }
+      document.documentElement.dataset.theme = media.matches ? "light" : "dark";
+    };
+    if (media.addEventListener) media.addEventListener("change", onChange);
+    else if (media.addListener) media.addListener(onChange);
+  }
+}
+
+async function bootLoad() {
+  showBootLoading();
   try {
-    const stored = localStorage.getItem(THEME_KEY);
-    if (stored === "light" || stored === "dark") document.documentElement.dataset.theme = stored;
-  } catch (_) {}
+    const data = await api("/api/overview");
+    if (!data) return;
+    if (!localStorage.getItem(TOKEN_KEY)) return;
+    applyOverview(data);
+    finishBootLoading();
+    lastOverviewSig = overviewSignature(data);
+    render();
+    revealContent();
+    lastLoadedAt = Date.now();
+    startPolling();
+    updateLive();
+  } catch (err) {
+    showBootError(err && err.message ? err.message : String(err));
+  }
 }
 
 async function boot() {
@@ -1123,18 +1510,12 @@ async function boot() {
     showLogin();
     return;
   }
-  const data = await api("/api/overview");
-  if (!data) return; // 401 already sent us to the login form
-  applyOverview(data);
   showApp();
-  render();
-  startPolling();
-  updateLive();
-  setTimeout(updateTabIndicator, 50);
+  await bootLoad();
 }
 
 document.addEventListener("visibilitychange", () => {
-  if (!document.hidden && !document.getElementById("app").hidden && localStorage.getItem(TOKEN_KEY)) {
+  if (!document.hidden && !bootLoading && !document.getElementById("app").hidden && localStorage.getItem(TOKEN_KEY)) {
     loadAll({ silent: true });
   }
 });
