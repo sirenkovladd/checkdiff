@@ -78,6 +78,7 @@ test "schedules parse durations and cron" {
     assert cron.ends_with("Z")
     assert validate_interval("5s") is .Some(_)
     assert validate_interval("15m") is .None
+    assert parse_timestamp("2026-12-30T07:48:34.783264Z") is .Some(_)
 }
 
 test "settings update applies partial blocks" {
@@ -124,4 +125,77 @@ test "LLM no-meaningful-change detection matches Go heuristic" {
     assert !is_no_meaningful_change("No meaningful change to the header, but a launch date was announced.")
     assert !is_no_meaningful_change("Price dropped to $9.")
     assert !is_no_meaningful_change("")
+}
+
+test "state v1 migrates, drops legacy html ids, and prune removes orphans" {
+    let v1 = """
+{
+  "version": 1,
+  "last_run": "2026-01-01T00:00:00Z",
+  "sources": {
+    "a": {"x": true, "y": true},
+    "b": {"only": true},
+    "oldhtml": {"txt:0123456789abcdef": true},
+    "c": {"z": true}
+  }
+}
+"""
+    let st = parse_state(v1)?
+    assert st.version == 2
+    assert st.last_run == "2026-01-01T00:00:00Z"
+    assert st.sources.len() == 3
+    assert st.sources.contains("a") && st.sources.contains("b") && st.sources.contains("c")
+    assert !st.sources.contains("oldhtml")
+    let sa = st.sources.get("a")?
+    assert sa.items.len() == 2 && sa.items.contains("x") && sa.items.contains("y")
+    prune_state(mut st, ["a", "c"])
+    assert st.sources.len() == 2 && !st.sources.contains("b")
+}
+
+test "trending remember keeps a sliding TTL and prunes stale repos" {
+    let ttl: i64 = 86_400_000_000_000
+    let st = new_state()
+    let a = Item { id: "a", title: "a", body: "daily", link: "" }
+    let b = Item { id: "b", title: "b", body: "weekly", link: "" }
+    let c = Item { id: "c", title: "c", body: "daily", link: "" }
+    let added0 = remember_trending(mut st, "trend", [clone_item(a), clone_item(b)], "2026-01-01T00:00:00Z", "2026-01-01T01:00:00Z", ttl)
+    assert added0.len() == 2
+    let added1 = remember_trending(mut st, "trend", [clone_item(a), clone_item(b), clone_item(c)], "2026-01-01T02:00:00Z", "2026-01-01T03:00:00Z", ttl)
+    assert added1.len() == 1 && added1[0].id == "c"
+    let ss = st.sources.get("trend")?
+    assert ss.items.len() == 3
+    assert (ss.seen_at.get("a") ?? "") == "2026-01-01T02:00:00Z"
+    // 22h after a,b,c were seen: sighting only a stays quiet and keeps b,c.
+    let added2 = remember_trending(mut st, "trend", [clone_item(a)], "2026-01-02T00:00:00Z", "2026-01-02T01:00:00Z", ttl)
+    assert added2.len() == 0
+    assert st.sources.get("trend")?.items.len() == 3
+    // 25h after b,c were last seen: they are pruned; a is still fresh.
+    let added3 = remember_trending(mut st, "trend", [clone_item(a)], "2026-01-02T03:00:00Z", "2026-01-02T04:00:00Z", ttl)
+    assert added3.len() == 0
+    let ss2 = st.sources.get("trend")?
+    assert ss2.items.len() == 1 && ss2.items.contains("a")
+    assert !ss2.seen_at.contains("b")
+    // b returns shortly after: forgotten, so it reports again.
+    let added4 = remember_trending(mut st, "trend", [clone_item(a), clone_item(b)], "2026-01-02T04:00:00Z", "2026-01-02T05:00:00Z", ttl)
+    assert added4.len() == 1 && added4[0].id == "b"
+}
+
+test "track17 events sort newest first and keep provider alignment for ties" {
+    let e1 = T17Event { time_iso: "", time_utc: "2026-01-02T10:00:00Z", description: "first", location: "", sub_status: "", raw_date: "", raw_time: "", provider: "P1" }
+    let e2 = T17Event { time_iso: "", time_utc: "2026-01-03T10:00:00Z", description: "newest", location: "", sub_status: "", raw_date: "", raw_time: "", provider: "P2" }
+    let e3 = T17Event { time_iso: "", time_utc: "2026-01-02T10:00:00Z", description: "tie", location: "", sub_status: "", raw_date: "", raw_time: "", provider: "P3" }
+    let sorted = sort_t17_events_desc(move [e1, e2, e3])
+    assert sorted[0].description == "newest" && sorted[0].provider == "P2"
+    assert sorted[1].description == "first" && sorted[1].provider == "P1"
+    assert sorted[2].description == "tie" && sorted[2].provider == "P3"
+}
+
+test "first-run config template parses with generated token" {
+    let text = default_config_template("abc123")
+    let c = parse_config(text)?
+    assert c.web_token == "abc123"
+    assert c.web_listen == "127.0.0.1:8080"
+    assert c.check_interval == "1h"
+    assert c.ntfy_topic == "REPLACE_ME"
+    assert c.sources.len() == 0
 }

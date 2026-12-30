@@ -4,7 +4,7 @@
 Run after building bin/checkdiff (Go) and /tmp/checkdiff-blood-release or
 with arguments: python3 blood/bench_slow.py <go-binary> <blood-binary>.
 """
-import http.client, json, pathlib, signal, subprocess, sys, tempfile, threading, time
+import http.client, json, pathlib, signal, socket, statistics, subprocess, sys, tempfile, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 class QuietThreadingHTTPServer(ThreadingHTTPServer):
@@ -135,18 +135,38 @@ def measure(binary, port, name, upstream_port, tmp):
     return {"ready_ms": round(ready * 1000, 1) if ready else None,
             "max_api_ms": round(max_api, 1), "stalls_gt_100ms": stalls}
 
+def free_port():
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    p = s.getsockname()[1]
+    s.close()
+    return p
+
+
+def summarize(rows):
+    return {
+        "ready_ms": round(statistics.median(r["ready_ms"] for r in rows), 1),
+        "max_api_ms": round(statistics.median(r["max_api_ms"] for r in rows), 1),
+        "stalls_gt_100ms": sum(r["stalls_gt_100ms"] for r in rows),
+    }
+
+
 def main():
     go_bin = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else ROOT / "bin" / "checkdiff")
     blood_bin = pathlib.Path(sys.argv[2] if len(sys.argv) > 2 else "/tmp/checkdiff-blood-release")
+    trials = int(sys.argv[3]) if len(sys.argv) > 3 else 3
     up = QuietThreadingHTTPServer(("127.0.0.1", 0), SlowHandler)
     port = up.server_address[1]
     threading.Thread(target=up.serve_forever, daemon=True).start()
     tmp = pathlib.Path(tempfile.mkdtemp(prefix="checkdiff-slow-"))
     try:
-        res = {
-            "go": measure(go_bin, 19012, "go", port, tmp),
-            "blood": measure(blood_bin, 19013, "blood", port, tmp),
-        }
+        rows = {"go": [], "blood": []}
+        binaries = {"go": go_bin, "blood": blood_bin}
+        for i in range(trials):
+            order = ["go", "blood"] if i % 2 == 0 else ["blood", "go"]
+            for label in order:
+                rows[label].append(measure(binaries[label], free_port(), label, port, tmp))
+        res = {label: summarize(rows[label]) for label in ("go", "blood")}
         print(json.dumps(res, indent=2))
     finally:
         up.shutdown()

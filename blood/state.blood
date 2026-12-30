@@ -24,6 +24,134 @@ pub fn parse_source_state(node: std.json.DocNode) -> SourceState {
     ss
 }
 
+fn parse_v1_source_state(node: std.json.DocNode) -> Option<SourceState> {
+    if !node.is_object() { return Option.None }
+    let ss = new_source_state()
+    let fields = node.fields()
+    let ok = true
+    while fields.next(node) is .Some(f) {
+        if f.value.as_bool() is .Some(v) {
+            ss.items.insert(f.key_str().clone(), v)
+        } else {
+            ok = false
+        }
+    }
+    if ok { Option.Some(ss) } else { Option.None }
+}
+
+fn is_legacy_html_id(k: str) -> bool {
+    if k.len() != 20u64 || !k.starts_with("txt:") { return false }
+    let bs: [u8] = k
+    for i in 4..bs.len() {
+        let c = bs[i]
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { return false }
+    }
+    true
+}
+
+fn has_legacy_html_ids(ss: SourceState) -> bool {
+    for k in ss.items.keys_view() {
+        if is_legacy_html_id(k) { return true }
+    }
+    false
+}
+
+pub fn prune_state(mut st: State, valid_ids: Vec<str>) {
+    let keep = Map.new<str, bool>()
+    for id in valid_ids { keep.insert(id.clone(), true) }
+    let stale: Vec<str> = []
+    for id in st.sources.keys_view() {
+        if !keep.contains(id) { stale.push(id.clone()) }
+    }
+    for id in stale { let _ = st.sources.remove(id) }
+}
+
+fn clone_source_state(ss: SourceState) -> SourceState {
+    let out = new_source_state()
+    for k in ss.items.keys_view() {
+        out.items.insert(k.clone(), ss.items.get(k) ?? false)
+    }
+    for k in ss.seen_at.keys_view() {
+        out.seen_at.insert(k.clone(), ss.seen_at.get(k) ?? "")
+    }
+    out.items_hash = ss.items_hash.clone()
+    out.items_count = ss.items_count
+    out.last_run = ss.last_run.clone()
+    out.next_run = ss.next_run.clone()
+    out.last_error = ss.last_error.clone()
+    out.last_added = ss.last_added
+    out.last_removed = ss.last_removed
+    out
+}
+
+pub fn remember_trending(mut st: State, source_id: str, current: Vec<Item>, now_str: str, next_run: str, forget_after_ns: i64) -> Vec<Item> {
+    let now_ns = match parse_timestamp(now_str) {
+        .Some(t) => t.ns,
+        .None => 0,
+    }
+    let ss = match st.sources.get_view(source_id) {
+        .Some(existing) => clone_source_state(existing),
+        .None => new_source_state(),
+    }
+    if ss.seen_at.len() == 0u64 && ss.items.len() > 0u64 {
+        // Legacy baselines (before SeenAt existed) count as seen-now
+        // so the upgrade doesn't flood.
+        for id in ss.items.keys_view() {
+            ss.seen_at.insert(id.clone(), now_str.clone())
+        }
+    }
+    let added: Vec<Item> = []
+    let reported = Map.new<str, bool>()
+    let in_current = Map.new<str, bool>()
+    for it in current {
+        in_current.insert(it.id.clone(), true)
+        let last_known = ss.seen_at.get_view(it.id) is .Some(_)
+        let mut_is_new = !last_known
+        if last_known {
+            let last_str = ss.seen_at.get(it.id) ?? ""
+            match parse_timestamp(last_str) {
+                .Some(ts) => {
+                    if now_ns - ts.ns > forget_after_ns { mut_is_new = true }
+                },
+                .None => { mut_is_new = true },
+            }
+        }
+        if mut_is_new && !reported.contains(it.id) {
+            reported.insert(it.id.clone(), true)
+            added.push(clone_item(it))
+        }
+        ss.seen_at.insert(it.id.clone(), now_str.clone())
+        ss.items.insert(it.id.clone(), true)
+    }
+    let stale: Vec<str> = []
+    for id in ss.seen_at.keys_view() {
+        if !in_current.contains(id) {
+            let last_str = ss.seen_at.get(id) ?? ""
+            let mut_old = true
+            match parse_timestamp(last_str) {
+                .Some(ts) => { mut_old = now_ns - ts.ns > forget_after_ns },
+                .None => {},
+            }
+            if mut_old { stale.push(id.clone()) }
+        }
+    }
+    for id in stale {
+        let _ = ss.seen_at.remove(id.clone())
+        let _ = ss.items.remove(id)
+    }
+    let ids: Vec<str> = []
+    for id in ss.items.keys_view() { ids.push(id.clone()) }
+    ss.items_hash = fingerprint_ids(mut ids)
+    ss.items_count = ss.items.len()
+    ss.last_run = now_str.clone()
+    ss.next_run = next_run.clone()
+    ss.last_error = ""
+    ss.last_added = added.len()
+    ss.last_removed = 0
+    st.sources.insert(source_id.clone(), move ss)
+    added
+}
+
 pub fn parse_state(text: str) -> State fails { Err } {
     let doc = match try std.json.Doc.parse(text) {
         .Ok(d) => d,
@@ -31,17 +159,32 @@ pub fn parse_state(text: str) -> State fails { Err } {
     }
     let st = new_state()
     let root = doc.root()
-    if root.get("version") is .Some(v) {
-        let version = v.as_u64() ?? 2u64
-        if version > 0u64 { st.version = version }
-    }
+    st.version = 2u64
     st.last_run = node_str(root, "last_run")
     if root.get("sources") is .Some(srcs) {
-        let fields = srcs.fields()
-        while fields.next(srcs) is .Some(f) {
-            let id = f.key_str().clone()
-            let ss = parse_source_state(f.value)
-            st.sources.insert(id, ss)
+        if srcs.is_object() {
+            let fields = srcs.fields()
+            while fields.next(srcs) is .Some(f) {
+                let id = f.key_str().clone()
+                let val = f.value
+                if !val.is_object() { continue }
+                let mut_parsed: Option<SourceState> = Option.None
+                let mut_is_v2 = false
+                if val.get("items_seen") is .Some(seen) {
+                    if seen.is_object() {
+                        mut_parsed = Option.Some(parse_source_state(val))
+                        mut_is_v2 = true
+                    }
+                }
+                if !mut_is_v2 {
+                    mut_parsed = parse_v1_source_state(val)
+                }
+                if mut_parsed is .Some(ss) {
+                    if !has_legacy_html_ids(ss) {
+                        st.sources.insert(id, ss)
+                    }
+                }
+            }
         }
     }
     st

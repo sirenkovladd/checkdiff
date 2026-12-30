@@ -233,14 +233,15 @@ fn fetch_page_llm(s: Source, now_ns: i64) -> Vec<Item> needs { http.Client } fai
     items
 }
 
-fn gh_run(args: Vec<str>) -> str needs { std.sys.Process } fails { Err } {
-    let cmd = std.sys.command("gh")
+fn gh_run(gh_path: str, args: Vec<str>) -> str needs { std.sys.Process } fails { Err } {
+    let prog = if gh_path.trim().len() > 0u64 { gh_path.trim().clone() } else { "gh" }
+    let cmd = std.sys.command(prog)
     for a in args {
         std.sys.arg(mut cmd, a)
     }
     let out = match try std.sys.run_bytes(cmd, 8_388_608u64) {
         .Ok(o) => o,
-        .Err(_) => fail Err.Server { text: "gh command failed (is gh installed and authenticated?)" },
+        .Err(_) => fail Err.Server { text: "gh command failed (${prog} is missing or not executable; is gh installed and authenticated?)" },
     }
     match out.status {
         .Code { code } => {
@@ -254,13 +255,13 @@ fn gh_run(args: Vec<str>) -> str needs { std.sys.Process } fails { Err } {
     std.text.from_utf8_lossy(out.stdout)
 }
 
-fn fetch_github_file(s: Source, now_ns: i64) -> Vec<Item> needs { std.sys.Process } fails { Err } {
+fn fetch_github_file(s: Source, now_ns: i64, gh_path: str) -> Vec<Item> needs { std.sys.Process } fails { Err } {
     let owner = render_template(s.owner, now_ns)
     let repo = render_template(s.repo, now_ns)
     let ref = if s.ref.len() > 0u64 { render_template(s.ref, now_ns) } else { "HEAD" }
     let path = render_template(s.path, now_ns)
     let api_path = "repos/${owner}/${repo}/contents/${path}?ref=${ref}"
-    let stdout = gh_run(["api", api_path.clone()])?
+    let stdout = gh_run(gh_path, ["api", api_path.clone()])?
     let doc = parse_json_doc(stdout)?
     let root = doc.root()
     let ty = node_str(root, "type")
@@ -1257,13 +1258,14 @@ fn fetch_track17(s: Source, now_ns: i64) -> Vec<Item> needs { http.Client } fail
         }
         if status.len() == 0u64 { status = track17_package_state(p.package_state) }
         if carrier.len() == 0u64 && p.first_car > 0 { carrier = "carrier ${p.first_car}" }
-        // Full event lists from details:
-        let events: Vec<T17Event> = []
+        // Full event lists from details, newest first (stable sort by UTC):
+        let raw_events: Vec<T17Event> = []
         for d in details {
             if std.text.ascii_upper_str(d.number.trim()) == num {
-                for ev in d.events { events.push(clone_t17_event(ev)) }
+                for ev in d.events { raw_events.push(clone_t17_event(ev)) }
             }
         }
+        let events = sort_t17_events_desc(move raw_events)
         if events.len() == 0u64 && p.last_event.trim().len() > 0u64 {
             match try std.json.Value.parse(p.last_event) {
                 .Ok(le) => {
@@ -1346,6 +1348,27 @@ fn fetch_track17(s: Source, now_ns: i64) -> Vec<Item> needs { http.Client } fail
     items
 }
 
+fn sort_t17_events_desc(move events: Vec<T17Event>) -> Vec<T17Event> {
+    let rest = events
+    let out: Vec<T17Event> = []
+    while rest.len() > 0u64 {
+        let best: u64 = 0
+        let best_time = rest[0].time_utc.clone()
+        for i in 1..rest.len() {
+            if rest[i].time_utc > best_time {
+                best = i
+                best_time = rest[i].time_utc.clone()
+            }
+        }
+        let picked = match try rest.remove(best) {
+            .Ok(v) => v,
+            .Err(_) => break,
+        }
+        out.push(picked)
+    }
+    out
+}
+
 fn clone_t17_event(ev: T17Event) -> T17Event {
     T17Event {
         time_iso: ev.time_iso.clone(), time_utc: ev.time_utc.clone(), description: ev.description.clone(),
@@ -1354,13 +1377,13 @@ fn clone_t17_event(ev: T17Event) -> T17Event {
     }
 }
 
-pub fn fetch_source(s: Source, now_ns: i64) -> Vec<Item> needs { http.Client, std.sys.Process } fails { Err } {
+pub fn fetch_source(s: Source, now_ns: i64, gh_path: str) -> Vec<Item> needs { http.Client, std.sys.Process } fails { Err } {
     match s.type {
         "json" => fetch_json_items(s, now_ns)?,
         "json_value" => fetch_json_value(s, now_ns)?,
         "html" => fetch_html_items(s, now_ns)?,
         "page_llm" => fetch_page_llm(s, now_ns)?,
-        "github_file" => fetch_github_file(s, now_ns)?,
+        "github_file" => fetch_github_file(s, now_ns, gh_path)?,
         "github_trending" => fetch_github_trending(s, now_ns)?,
         "costco" => fetch_costco(s, now_ns)?,
         "parcel" => fetch_parcel(s, now_ns)?,

@@ -1,12 +1,116 @@
 namespace checkdiff
 
-fn load_config_file(path: str) -> Config needs { std.sys.Fs } fails { Err } {
+fn generate_token() -> str needs { std.sys.Random } fails { Err } {
+    let bytes = match try std.sys.Random.bytes(32u64) {
+        .Ok(b) => b,
+        .Err(_) => fail Err.Server { text: "generate token failed" },
+    }
+    std.enc.base64_str(bytes, std.enc.Base64.UrlNoPad)
+}
+
+fn default_config_template(token: str) -> str {
+    let tpl = """
+# checkdiff config — auto-generated on first run.
+#
+# The web UI token below was generated for this install. To rotate
+# it, edit this file and restart the daemon.
+
+[ntfy]
+server = "https://ntfy.sh"
+topic  = "REPLACE_ME"
+
+[web]
+listen = "127.0.0.1:8080"
+token  = "__GENERATED_TOKEN__"
+
+[check]
+# Default interval when a source doesn't set its own check_interval.
+check_interval = "1h"
+
+# Optional LLM summarizer for page_llm sources. The key itself
+# is never stored here — only where to find it. With no model
+# set, page_llm sources send a static from/to diff instead of
+# an LLM summary.
+#
+# [llm]
+# provider     = "responses"                    # openai, anthropic, or responses (match the model's endpoint)
+# server       = "https://opencode.ai/zen/go/v1" # opencode Go base URL
+# model        = "muse-spark-1.3-contributor"
+# api_key_env  = "OPENCODE_API_KEY"              # env var holding the key
+# api_key_file = "/path/to/key"                 # or a file (raw or JSON)
+# api_key_path = "opencode-go.key"              # dot path into a JSON store (e.g. ~/.pi/agent/auth.json)
+# max_tokens   = 300
+
+# Each [[sources]] block is one thing to monitor. The example below
+# is commented out — uncomment and edit to add your first source.
+#
+# [[sources]]
+# id              = "openrouter-models"
+# name            = "OpenRouter Models"
+# type            = "json"
+# url             = "https://openrouter.ai/api/v1/models"
+# enabled         = true
+# check_interval  = "30m"
+# topic           = "my-own-channel"   # optional; blank = global [ntfy].topic
+# items_path      = "data"
+# id_field        = "id"
+# title_field     = "name"
+# hide_source     = true   # omit the "Source: <url>" trailer from the notification body
+"""
+    tpl.replace("__GENERATED_TOKEN__", token)
+}
+
+fn ensure_config_for_daemon(path: str) -> () needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { Err } {
+    let exists = match try std.sys.Fs.exists(path) {
+        .Ok(v) => v,
+        .Err(_) => fail Err.Server { text: "stat config ${path}: failed" },
+    }
+    if exists { return }
+    let token = generate_token()?
+    let slash: i64 = -1
+    let bs: [u8] = path
+    let i: u64 = 0
+    while i < bs.len() {
+        if bs[i] == '/' { slash = i.to_i64() }
+        i += 1u64
+    }
+    if slash > 0 {
+        let parent = path[0u64..slash.to_u64()]
+        match try std.sys.Fs.make_dir_all(parent) {
+            .Ok(_) => {},
+            .Err(_) => fail Err.Server { text: "mkdir config dir: failed" },
+        }
+    }
+    let body = default_config_template(token.clone())
+    match try std.sys.Fs.write_atomic(path, std.bytes.of_str(body)) {
+        .Ok(_) => {},
+        .Err(_) => fail Err.Server { text: "write config ${path}: failed" },
+    }
+    // The generated config contains the web token; keep it owner-only.
+    match try std.sys.Fs.open(path, std.sys.OpenHow.ReadWrite) {
+        .Ok(fd) => {
+            let _ = try std.sys.set_file_mode(fd, 0o600u32);
+            std.sys.close_quiet(move fd)
+        },
+        .Err(_) => {},
+    }
+    std.sys.Stdio.eprintln("==========================================================")
+    std.sys.Stdio.eprintln("generated new config at ${path}")
+    std.sys.Stdio.eprintln("web UI token: ${token}")
+    std.sys.Stdio.eprintln("paste the token into the web UI's sign-in form.")
+    std.sys.Stdio.eprintln("==========================================================")
+}
+
+fn load_config_file(path: str) -> (Config, str) needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { Err } {
+    ensure_config_for_daemon(path.clone())?
     let bytes = match try std.sys.Fs.read(path) {
         .Ok(b) => b,
         .Err(_) => fail Err.Server { text: "read config ${path}: failed" },
     }
     let text = std.text.from_utf8_lossy(bytes)
-    parse_config(text)?
+    let digest = sha256_hex_str(text.clone())
+    let cfg = parse_config(text)?
+    (cfg, digest)
 }
 
 fn load_state_file(path: str) -> State needs { std.sys.Fs } {
@@ -88,12 +192,14 @@ fn default_state_path() -> str needs { std.sys.Env } {
 struct Cli {
     config_path: str,
     state_path: str,
+    gh_path: str,
     verbose: bool,
 }
 
 fn parse_cli(args: Vec<str>) -> Cli needs { std.sys.Env } {
     let cfg = default_config_path()
     let st = default_state_path()
+    let gh_path = ""
     let verbose = false
     let i: u64 = 0
     while i < args.len() {
@@ -104,6 +210,9 @@ fn parse_cli(args: Vec<str>) -> Cli needs { std.sys.Env } {
         } else if (a == "-state" || a == "--state") && i + 1u64 < args.len() {
             st = (args.get(i + 1u64) ?? "").clone()
             i += 2u64
+        } else if (a == "-gh" || a == "--gh") && i + 1u64 < args.len() {
+            gh_path = (args.get(i + 1u64) ?? "").clone()
+            i += 2u64
         } else if a == "-v" || a == "--verbose" {
             verbose = true
             i += 1u64
@@ -111,16 +220,17 @@ fn parse_cli(args: Vec<str>) -> Cli needs { std.sys.Env } {
             i += 1u64
         }
     }
-    Cli { config_path: cfg, state_path: st, verbose: verbose }
+    Cli { config_path: cfg, state_path: st, gh_path: gh_path, verbose: verbose }
 }
 
-fn serve_app(listener: std.os.Fd, signals: std.sys.SignalWatcher) -> () needs { http.App, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } fails { Err } {
-    http.serve_on_signals(listener, signals, http.ServeOptions {}, |_ms: u64| -> http.TickAction {
-        http.TickAction.Continue
+fn serve_app(listener: std.os.Fd, signals: std.sys.SignalWatcher) -> bool needs { http.App, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, Store } fails { Err } {
+    http.serve_on_signals(listener, signals, http.ServeOptions { tick_ms: .Some(200u64), drain_ms: 500u64 }, |_ms: u64| -> http.TickAction {
+        if Store.listen_restart_pending() { http.TickAction.Stop } else { http.TickAction.Continue }
     }) catch {
         std.sys.IoError { .. } => fail Err.Server { text: "server I/O error" },
         _ => fail Err.Server { text: "server routing error" },
     }
+    Store.consume_listen_restart()
 }
 
 pub fn main() fails { std.sys.IoError } {
@@ -132,16 +242,20 @@ pub fn main() fails { std.sys.IoError } {
         http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true })
     } {
         let cli = parse_cli(std.os.args())
-        let cfg = match try load_config_file(cli.config_path.clone()) {
-            .Ok(c) => c,
+        let loaded = match try load_config_file(cli.config_path.clone()) {
+            .Ok(v) => v,
             .Err(e) => {
                 std.sys.Stdio.eprintln("checkdiff: ${err_text(e)}")
                 return
             },
         }
+        let (cfg, config_digest) = loaded
         let st = load_state_file(cli.state_path.clone())
-        let listen_display = cfg.web_listen.clone()
-        let (addr, port) = parse_listen(cfg.web_listen)
+        let mut_loaded_state = st
+        let valid_ids: Vec<str> = []
+        for s in cfg.sources { valid_ids.push(s.id.clone()) }
+        prune_state(mut mut_loaded_state, valid_ids)
+        let st = mut_loaded_state
         let data = Data {
             config_path: cli.config_path,
             state_path: cli.state_path,
@@ -151,28 +265,48 @@ pub fn main() fails { std.sys.IoError } {
             pending: Map.new<str, bool>(),
             inflight: Map.new<str, bool>(),
             env_vars: std.sys.Env.vars(),
-            config_digest: "",
+            config_digest: config_digest,
+            gh_path: cli.gh_path,
+            listen_restart: false,
         }
         let shared: std.sync.Shared<std.sync.Mutex<Data>> = std.sync.Shared.new_mutex(data)
         provide { Store.Handle(move shared), Api } {
-            let listener = http.listen_on(addr, port)?
-            defer { std.sys.Net.close(move listener) ?? () }
             let signals = std.sys.Signals.open([.Int, .Term])?
             defer signals.close() ?? ()
-            std.sys.Stdio.eprintln("checkdiff-blood listening on ${listen_display}")
             scope {
                 let stop: std.sync.Shared<std.sync.Mutex<bool>> = std.sync.Shared.new_mutex(false)
                 let sched_task: std.tasks.Task<(), std.tasks.NoError> = fork {
                     scheduler_loop(move stop.share())
                 }
-                let res = try serve_app(listener, signals)
+                let running = true
+                while running {
+                    let listen_display = Store.current_listen()
+                    let (addr, port) = parse_listen(listen_display.clone())
+                    let bound = try http.listen_on(addr, port)
+                    match bound {
+                        .Ok(listener) => {
+                            std.sys.Stdio.eprintln("checkdiff-blood listening on ${listen_display}")
+                            let restart = match try serve_app(listener, signals) {
+                                .Ok(v) => v,
+                                .Err(e) => {
+                                    std.sys.Stdio.eprintln("checkdiff: ${err_text(e)}")
+                                    false
+                                },
+                            }
+                            std.sys.Net.close(move listener) ?? ()
+                            if !restart { running = false }
+                        },
+                        .Err(e) => {
+                            std.sys.Stdio.eprintln("checkdiff: web listen ${listen_display} failed: ${e}")
+                            running = false
+                        },
+                    }
+                }
                 std.sync.Shared.with_mutex(stop, { mut f => f = true })
                 let _ = std.tasks.Task.join<(), std.tasks.NoError>(move sched_task)
                 std.sync.Shared.release_mutex(move stop)
-                if res is .Err(e) {
-                    std.sys.Stdio.eprintln("checkdiff: ${err_text(e)}")
-                }
             }
+            Store.shutdown_save()
         }
     }
 }

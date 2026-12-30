@@ -17,6 +17,10 @@ pub service Store {
     fn run_one_due() -> ()
     fn reload_if_changed() -> ()
     fn flush_state() -> ()
+    fn current_listen() -> str
+    fn listen_restart_pending() -> bool
+    fn consume_listen_restart() -> bool
+    fn shutdown_save() -> ()
 }
 
 fn save_config_file(path: str, cfg: Config) needs { std.sys.Fs } fails { Err } {
@@ -68,7 +72,7 @@ fn build_content_data(d: Data, id: str) -> ContentData fails { Err } {
     cd
 }
 
-fn build_content_json(src: Source, cd: ContentData) -> str needs { std.sys.Process, std.sys.Clock } fails { Err } {
+fn build_content_json(src: Source, cd: ContentData, gh_path: str) -> str needs { std.sys.Process, std.sys.Clock } fails { Err } {
     let out = std.bytes.Bytes.new()
     out.push_str("{\"type\":")
     push_json_string(mut out, cd.typ)
@@ -96,7 +100,7 @@ fn build_content_json(src: Source, cd: ContentData) -> str needs { std.sys.Proce
         let ref = if src.ref.len() > 0u64 { render_template(src.ref, std.time.wall_ns()) } else { "HEAD" }
         let path = render_template(src.path, std.time.wall_ns())
         let api_path = "repos/${owner}/${repo}/commits?path=${path}&sha=${ref}&per_page=1"
-        let stdout = gh_run(["api", api_path])?
+        let stdout = gh_run(gh_path, ["api", api_path])?
         let root = match try std.json.Value.parse(stdout) {
             .Ok(v) => v,
             .Err(_) => fail Err.Server { text: "decode gh commit: invalid JSON" },
@@ -166,6 +170,18 @@ fn apply_fetch_error(mut d: Data, s: Source, msg: str, now_str: str, next_run: s
 
 fn apply_fetch_success(mut d: Data, s: Source, items: Vec<Item>, now_str: str, next_run: str) -> CheckOutcome needs { std.sys.Fs } {
     let first_run = d.state.sources.get_view(s.id) is .None
+    if s.type == "github_trending" {
+        let forget_ns = match parse_duration_ns(s.forget_after) {
+            .Some(v) => if v > 0 { v } else { 2_592_000_000_000_000i64 },
+            .None => 2_592_000_000_000_000i64,
+        }
+        let added = remember_trending(mut d.state, s.id, items, now_str, next_run, forget_ns)
+        if first_run || added.len() == 0u64 { return no_outcome() }
+        let n = format_source(s, added, [])
+        if n.title.trim().len() == 0u64 && n.body.trim().len() == 0u64 { return no_outcome() }
+        let topic = source_resolved_topic(s, d.config.ntfy_topic)
+        return CheckOutcome { notify: true, n: n, server: d.config.ntfy_server.clone(), topic: topic }
+    }
     if first_run {
         remember(mut d.state, s.id, items, now_str, next_run, 0, 0, "")
             return no_outcome()
@@ -280,7 +296,7 @@ fn run_page_llm_check(shared: std.sync.Shared<std.sync.Mutex<Data>>, s: Source, 
     publish_outcome(out)
 }
 
-fn run_check_body(shared: std.sync.Shared<std.sync.Mutex<Data>>, s: Source) needs { std.sys.Fs, std.sys.Clock, http.Client, std.sys.Process } {
+fn run_check_body(shared: std.sync.Shared<std.sync.Mutex<Data>>, s: Source) needs { std.sys.Fs, std.sys.Clock, http.Client, std.sys.Process, std.sys.Stdio } {
     let now_ns = std.time.wall_ns()
     let now_ts = std.sys.Clock.wall()
     let now_str = std.time.format_rfc3339(now_ts)
@@ -295,9 +311,17 @@ fn run_check_body(shared: std.sync.Shared<std.sync.Mutex<Data>>, s: Source) need
             return
         },
     }
-    let fetched = try fetch_source(clone_source(s), now_ns)
+    let verbose = std.sync.Shared.with_mutex(shared, { d => d.verbose })
+    let gh_path = std.sync.Shared.with_mutex(shared, { d => d.gh_path.clone() })
+    if verbose {
+        std.sys.Stdio.eprintln("[${s.id}] fetch: ${s.type} ${s.url}")
+    }
+    let fetched = try fetch_source(clone_source(s), now_ns, gh_path)
     match fetched {
         .Ok(items) => {
+            if verbose {
+                std.sys.Stdio.eprintln("[${s.id}] fetch ok: ${items.len()} items")
+            }
             if s.type == "page_llm" {
                 run_page_llm_check(shared, s, items, now_str, next_run)
             } else {
@@ -307,13 +331,16 @@ fn run_check_body(shared: std.sync.Shared<std.sync.Mutex<Data>>, s: Source) need
         },
         .Err(e) => {
             let msg = err_text(e)
+            if verbose {
+                std.sys.Stdio.eprintln("[${s.id}] check failed: ${msg}")
+            }
             let out = std.sync.Shared.with_mutex(shared, { mut d => apply_fetch_error(mut d, s, msg, now_str, next_run) })
             publish_outcome(out)
         },
     }
 }
 
-fn run_check_shared(shared: std.sync.Shared<std.sync.Mutex<Data>>, s: Source) needs { std.sys.Fs, std.sys.Clock, http.Client, std.sys.Process } {
+fn run_check_shared(shared: std.sync.Shared<std.sync.Mutex<Data>>, s: Source) needs { std.sys.Fs, std.sys.Clock, http.Client, std.sys.Process, std.sys.Stdio } {
     let sid = s.id.clone()
     run_check_body(shared, s)
     std.sync.Shared.with_mutex(shared, { mut d => { let _ = d.inflight.remove(sid) } })
@@ -397,12 +424,15 @@ fn config_file_changed(shared: std.sync.Shared<std.sync.Mutex<Data>>) -> () need
             if !ids.contains(id) { stale.push(id.clone()) }
         }
         for id in stale { let _ = d.state.sources.remove(id) }
+        let old_listen = d.config.web_listen.clone()
         d.config = parsed
+        if d.config.web_listen != old_listen { d.listen_restart = true }
+        for id in stale { let _ = d.pending.remove(id.clone()); let _ = d.inflight.remove(id) }
         d.config_digest = digest
     } })
 }
 
-layer Store.Handle(move shared: std.sync.Shared<std.sync.Mutex<Data>>): Store needs { std.sys.Fs, std.sys.Clock, http.Client, std.sys.Process, std.sys.Random } {
+layer Store.Handle(move shared: std.sync.Shared<std.sync.Mutex<Data>>): Store needs { std.sys.Fs, std.sys.Clock, http.Client, std.sys.Process, std.sys.Random, std.sys.Stdio } {
     fn check_auth(token: str) -> bool {
         if token.len() == 0u64 { return false }
         std.sync.Shared.with_mutex(shared, { d => d.config.web_token.len() > 0u64 && d.config.web_token == token })
@@ -468,17 +498,17 @@ layer Store.Handle(move shared: std.sync.Shared<std.sync.Mutex<Data>>): Store ne
     }
 
     fn api_content(id: str) -> str fails { Err } {
-        let pair = std.sync.Shared.with_mutex(shared, { d => {
+        let triple = std.sync.Shared.with_mutex(shared, { d => {
             let idx = match find_source_index(d.config.sources, id) {
                 .Some(i) => i,
                 .None => fail Err.NotFound { text: "source \"${id}\" not found" },
             }
             let src = clone_source(d.config.sources[idx])
             let cd = build_content_data(d, id)?
-            (src, cd)
+            (src, cd, d.gh_path.clone())
         }})
-        let (src, cd) = pair
-        build_content_json(src, cd)?
+        let (src, cd, gh_path) = triple
+        build_content_json(src, cd, gh_path)?
     }
 
     fn api_trigger_run(id: str) -> () fails { Err } {
@@ -497,7 +527,9 @@ layer Store.Handle(move shared: std.sync.Shared<std.sync.Mutex<Data>>): Store ne
 
     fn api_update_settings(body: str) -> str fails { Err } {
         std.sync.Shared.with_mutex(shared, { mut d => {
+            let old_listen = d.config.web_listen.clone()
             apply_settings_body(mut d.config, body)?
+            if d.config.web_listen != old_listen { d.listen_restart = true }
             save_config_file(d.config_path, d.config)?
             config_json(d.config, true)
         }})
@@ -536,6 +568,29 @@ layer Store.Handle(move shared: std.sync.Shared<std.sync.Mutex<Data>>): Store ne
 
     fn flush_state() -> () {
         std.sync.Shared.with_mutex(shared, { mut d => {
+            let _ = try save_state_file(d.state_path, d.state)
+        } })
+    }
+
+    fn current_listen() -> str {
+        std.sync.Shared.with_mutex(shared, { d => d.config.web_listen.clone() })
+    }
+
+    fn listen_restart_pending() -> bool {
+        std.sync.Shared.with_mutex(shared, { d => d.listen_restart })
+    }
+
+    fn consume_listen_restart() -> bool {
+        std.sync.Shared.with_mutex(shared, { mut d => {
+            let v = d.listen_restart
+            d.listen_restart = false
+            v
+        } })
+    }
+
+    fn shutdown_save() -> () {
+        std.sync.Shared.with_mutex(shared, { mut d => {
+            d.state.last_run = std.time.format_rfc3339(std.sys.Clock.wall())
             let _ = try save_state_file(d.state_path, d.state)
         } })
     }

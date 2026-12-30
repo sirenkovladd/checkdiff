@@ -1,9 +1,9 @@
 # checkdiff in Blood (experimental branch)
 
-A partial rewrite of the checkdiff daemon and HTTP server in
+A rewrite of the checkdiff daemon and HTTP server in
 [Blood](https://blood-lang.org/) 0.0.27. It lives on the
 `blood-rewrite` branch only; **do not merge or deploy it yet**.
-See [`COMPARISON.md`](COMPARISON.md) for measurements and gaps.
+See [`COMPARISON.md`](COMPARISON.md) for measurements and parity.
 
 ## Build, test, run
 
@@ -35,68 +35,67 @@ cd blood
 `build-linux.sh` wraps `zig cc` as the cross-linker because Blood's
 `linux-x64` target otherwise invokes a host Linux clang/sysroot that does
 not exist on macOS. Set `ZIG_TARGET=x86_64-linux-gnu` for a glibc build.
+The resulting static binary has been smoke-tested on `luiscup`
+(Linux 5.15 x86-64): API/UI, source checks, trigger, and ntfy
+notification all pass.
 
 `PoolTasks` width defaults to the CPU count; set `BLOOD_THREADS=N` when
 checking more sources concurrently than CPUs.
 
 ## What is ported
 
-- TOML config load/write, JSON state load/write (v2 shape), schedule
-  parsing (durations and 5-field cron via the `schedule` package),
-  URL templates.
+- TOML config load/write, defaults, and first-run generation (0600
+  file with a random 32-byte base64url token, logged to stderr like Go).
+- JSON state load/write (v2), v1 migration, legacy html-id dropping,
+  startup + hot-reload orphan pruning, top-level `last_run` update on
+  shutdown, and `github_trending` sliding-TTL seen cache.
+- Schedule parsing (durations and 5-field cron via the `schedule`
+  package), URL templates.
 - HTTP API: `/api/overview`, `/api/state`, `/api/config`, sources CRUD,
   source content, trigger run, settings, token rotation; static UI
   assets; bearer/`?token=` auth.
 - ntfy publishing and diff notifications (list, value-change, page,
   GitHub file, trending, Amazon, parcel).
-- Source types: `json`, `json_value`, `html` (small HTML scanner),
-  `page_llm` (LLM summarizer via OpenAI chat / OpenAI Responses /
-  Anthropic with env or file API key, per-source prompt/model override,
-  `NO_MEANINGFUL_CHANGE` suppression, and static from/to fallback),
-  `github_file` (via `gh api`), `github_trending`, `costco`, `parcel`,
-  `amazon` (browser headers, session cookies, interstitial clearance
-  handshake, delivery milestone parser, product availability/title
-  fallback), `nfvl`, and `track17` (cookie-auth list + detail APIs).
-- Config hot reload: a background poll checks `config.toml` every
-  second and applies source/setting changes live, pruning state for
-  removed sources. API writes take effect immediately.
-- State changes from checks are batched and flushed once per scheduler
-  batch; API mutations (add/update/delete/settings) persist immediately.
+- Source types: `json`, `json_value`, `html`, `page_llm` (LLM
+  summarizer via OpenAI chat / OpenAI Responses / Anthropic, env or
+  file API key, per-source model/prompt, `NO_MEANINGFUL_CHANGE`
+  suppression, static fallback), `github_file` (via `gh`, with `-gh` /
+  `--gh` override), `github_trending`, `costco`, `parcel`, `amazon`
+  (browser headers, cookies, interstitial clearance, milestone parser,
+  availability/title fallback), `nfvl`, and `track17` (cookie-auth list
+  + detail APIs, newest-first event sort, fallback to list row).
+- Hot reload: 1 s polling watcher applies source and settings changes
+  live, prunes removed-source state, and gracefully drains/rebinds
+  `web.listen` (via file edits or Settings API).
+- CLI: `-config`, `-state`, `-gh`, `-v` (fetch/result/error logs).
+- Linux cross-compile via `build-linux.sh`.
 
 ## Known gaps / differences from Go
 
-- **Concurrency model:** a background scheduler task sleeps until a
-  source is due, then forks one Blood task per due source on
-  `PoolTasks` worker threads (via `scope`/`fork` and `std.tasks`), so
-  checks run in parallel and HTTP stays responsive. Unlike Go's one
-  goroutine per source, checks run in batches bounded by `PoolTasks`
-  width (`BLOOD_THREADS`, default CPU count) and the dispatcher waits
-  for its batch before taking the next round. State is flushed once per
-  batch rather than per source.
-- **`amazon`** matches the Go parser for product availability/title
-  and delivery milestones, and clears the `validateCaptcha`
-  interstitial with cookies/query inputs; edge cases in Amazon markup
-  changes may still differ from Go's full DOM walker.
-- **`track17`** detail-endpoint failures fall back to the list row;
-  event sorting is not implemented.
-- **Config hot reload:** manual edits to `config.toml` are picked up by
-  1 s polling (not fsnotify). Changing `web.listen` via settings or
-  editing it in the file does not rebind the listener until restart.
-- **First-run generation:** missing `config.toml` is an error instead
-  of auto-generating a starter config/token.
-- **State handling:** no v1 migration or orphan-state pruning on config
-  load (hot reload prunes removed sources); `last_run` top-level update
-  is not written; the trending seen-cache is replaced by a plain
-  current-set baseline (no sliding TTL).
-- **Config/LLM env snapshots:** environment variables for LLM keys are
-  captured at startup, so exporting a new key env var requires a
-  restart; config-file changes (including an API key file path) reload
-  live.
-- **CLI:** supports `-config`, `-state`, `-v` (verbose parsed but no
-  per-fetch logs); no `-gh` path flag or auto-discovery beyond `PATH`.
-- **Linux build:** cross-compiles to a static musl x86-64 ELF with
-  `build-linux.sh`, but has not been run on a Linux machine on this
-  host. Blood's TLS/crypto is pre-alpha and unaudited.
+- **Concurrency model:** a background scheduler task dispatches due
+  sources on `PoolTasks` worker threads (`scope`/`fork`), so checks run
+  in parallel and HTTP stays responsive. Unlike Go's one goroutine per
+  source, checks run in batches bounded by `PoolTasks` width
+  (`BLOOD_THREADS`, default CPU count), and the dispatcher waits for its
+  batch before the next round. State is flushed once per batch instead
+  of per source.
+- **Parsers:** Amazon and HTML scanning use heuristic scanners rather
+  than Go's `golang.org/x/net/html` DOM parser; current fixtures and
+  live-shaped markup match, but future markup changes could parse
+  differently. `track17` detail failures still fall back to the list
+  row.
+- **Config hot reload:** uses 1 s polling instead of fsnotify;
+  `web.listen` changes drain and rebind after up to ~0.2 s tick +
+  0.5 s drain.
+- **Clearing the web token at runtime** stops Go's HTTP server; Blood's
+  listener stays up and denies auth until the token is set again
+  (config reload re-enables access).
+- **LLM env vars:** the process environment is captured at startup, so
+  the snapshot includes every variable present then (matching what a
+  running process can see; Go also cannot observe variables exported
+  into a shell after the process started).
+- **Blood caveats:** pre-alpha 0.0.27 with unaudited TLS/crypto; not
+  deployed or merged.
 
 ## Benchmarks
 

@@ -139,6 +139,8 @@ pub struct Data {
     inflight: Map<str, bool>,
     env_vars: Vec<(str, str)>,
     config_digest: str,
+    gh_path: str,
+    listen_restart: bool,
 }
 
 pub struct Item {
