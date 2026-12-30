@@ -21,7 +21,6 @@ let currentMonoClass = "";
 let rotatedToken = "";
 let contentRequestSeq = 0;
 let lastLoadedAt = 0;
-let loadInFlight = false;
 let pollErrorShown = "";
 let confirmAction = null;
 let pollTimer = null;
@@ -192,12 +191,13 @@ function logout() {
   showLogin();
 }
 
+let loadSeq = 0;
 async function loadAll(opts = {}) {
-  if (loadInFlight) return false;
-  loadInFlight = true;
+  const seq = ++loadSeq;
   try {
     const data = await api("/api/overview");
     if (!data) return false;
+    if (seq !== loadSeq || !localStorage.getItem(TOKEN_KEY)) return false;
     applyOverview(data);
     lastLoadedAt = Date.now();
     pollErrorShown = "";
@@ -212,8 +212,6 @@ async function loadAll(opts = {}) {
       toast({ kind: "err", title: "Connection problem", body: err.message, timeout: 4500 });
     }
     return false;
-  } finally {
-    loadInFlight = false;
   }
 }
 
