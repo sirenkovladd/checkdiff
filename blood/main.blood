@@ -150,6 +150,8 @@ pub fn main() fails { std.sys.IoError } {
             verbose: cli.verbose,
             pending: Map.new<str, bool>(),
             inflight: Map.new<str, bool>(),
+            env_vars: std.sys.Env.vars(),
+            config_digest: "",
         }
         let shared: std.sync.Shared<std.sync.Mutex<Data>> = std.sync.Shared.new_mutex(data)
         provide { Store.Handle(move shared), Api } {

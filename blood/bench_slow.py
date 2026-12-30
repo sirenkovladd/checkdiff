@@ -7,6 +7,11 @@ with arguments: python3 blood/bench_slow.py <go-binary> <blood-binary>.
 import http.client, json, pathlib, signal, subprocess, sys, tempfile, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+class QuietThreadingHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+    def handle_error(self, request, client_address):
+        pass
+
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 TOKEN = "bench-token"
 
@@ -57,10 +62,37 @@ def api(port, path, timeout=5):
     c.close()
     return r.status, time.perf_counter() - t, b
 
+def warmup(binary, port, cfg, state):
+    if state.exists():
+        state.unlink()
+    proc = subprocess.Popen([str(binary), "-config", str(cfg), "-state", str(state)],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        deadline = time.time() + 6
+        while time.time() < deadline:
+            try:
+                st, _, _ = api(port, "/api/state", timeout=1)
+                if st == 200:
+                    break
+            except Exception:
+                pass
+            time.sleep(0.005)
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=3)
+        except Exception:
+            proc.kill(); proc.wait()
+    if state.exists():
+        state.unlink()
+
 def measure(binary, port, name, upstream_port, tmp):
     cfg = tmp / f"{name}.toml"
     cfg.write_text(config(port, upstream_port))
     state = tmp / f"{name}-state.json"
+    if state.exists():
+        state.unlink()
+    warmup(binary, port, cfg, state)
     proc = subprocess.Popen([str(binary), "-config", str(cfg), "-state", str(state)],
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     t0 = time.perf_counter()
@@ -92,7 +124,7 @@ def measure(binary, port, name, upstream_port, tmp):
                     break
         except Exception:
             pass
-        time.sleep(0.02)
+        time.sleep(0.003)
     stop = True
     th.join(timeout=1)
     proc.send_signal(signal.SIGTERM)
@@ -106,7 +138,7 @@ def measure(binary, port, name, upstream_port, tmp):
 def main():
     go_bin = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else ROOT / "bin" / "checkdiff")
     blood_bin = pathlib.Path(sys.argv[2] if len(sys.argv) > 2 else "/tmp/checkdiff-blood-release")
-    up = ThreadingHTTPServer(("127.0.0.1", 0), SlowHandler)
+    up = QuietThreadingHTTPServer(("127.0.0.1", 0), SlowHandler)
     port = up.server_address[1]
     threading.Thread(target=up.serve_forever, daemon=True).start()
     tmp = pathlib.Path(tempfile.mkdtemp(prefix="checkdiff-slow-"))

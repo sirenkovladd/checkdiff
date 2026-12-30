@@ -101,3 +101,27 @@ test "nfvl schedule parser reads the fall-2026 row layout" {
     assert g.location == "Gym A"
     assert g.game_id == 0
 }
+
+test "amazon parsers extract milestone status and product availability" {
+    let tracking = "<div role=\"list\" class=\"a-box pt-status-milestones\" aria-label=\"Delivery status: Out for delivery; Step 3 of 4.\"><div class=\"pt-status-milestone\" data-percent-complete=\"100\" data-last-reached=\"true\"><div class=\"pt-status-milestone-label\">Shipped</div></div><div class=\"pt-status-milestone\" data-percent-complete=\"100\" data-last-reached=\"true\"><div class=\"pt-status-milestone-label\">Out for delivery</div></div><div class=\"pt-status-milestone\" data-percent-complete=\"51\"><div class=\"pt-status-milestone-label\">Delivered</div></div></div>"
+    let st = parse_amazon_status(tracking) ?? ("", "")
+    assert st.1 == "Out for delivery; Step 3 of 4 (51%)"
+    let product = "<div id=\"availability\"><span>Only 2 left in stock.</span></div><span id=\"productTitle\"> Widget </span>"
+    let pr = parse_amazon_product(product) ?? ("", "")
+    assert pr.0 == "Only 2 left in stock."
+    assert pr.1 == "Widget"
+    let interstitial = "<form method=\"GET\" action=\"/errors_page/validateCaptcha?amzn=1\"><input type=\"hidden\" name=\"amzn\" value=\"abc\"><input type=\"hidden\" name=\"amzn-r\" value=\"/dp/X\"></form>"
+    let url = amazon_interstitial_url("https://www.amazon.ca/dp/X", interstitial) ?? ""
+    assert url.starts_with("https://www.amazon.ca/errors_page/validateCaptcha?")
+    assert url.contains("amzn=abc")
+    assert !url.contains("amzn=1&")
+}
+
+test "LLM no-meaningful-change detection matches Go heuristic" {
+    assert is_no_meaningful_change("NO_MEANINGFUL_CHANGE")
+    assert is_no_meaningful_change("  no meaningful change.  ")
+    assert is_no_meaningful_change("No significant change — only boilerplate timestamps.")
+    assert !is_no_meaningful_change("No meaningful change to the header, but a launch date was announced.")
+    assert !is_no_meaningful_change("Price dropped to $9.")
+    assert !is_no_meaningful_change("")
+}

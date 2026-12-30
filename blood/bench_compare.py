@@ -33,6 +33,12 @@ MAIN_TEXT = " ".join(f"Paragraph {i} with enough words to look like real content
 MAIN_HTML = f"<html><body><main><h1>Bench page</h1><p>{MAIN_TEXT}</p></main></body></html>"
 VALUE_JSON = json.dumps({"status": "2 spots left", "nested": {"count": 3}})
 
+class QuietThreadingHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+    request_queue_size = 128
+    def handle_error(self, request, client_address):
+        pass
+
 class Upstream(BaseHTTPRequestHandler):
     counts = {}
     lock = threading.Lock()
@@ -195,12 +201,49 @@ def ab_bench(port, path, n, concurrency):
         return {"error": proc.stdout[-1000:]}
     return parse_ab(proc.stdout)
 
+def warmup(binary, port, cfg, state):
+    """Run one throwaway launch before measuring.
+
+    macOS validates and page-caches a newly written executable on its
+    first launch; that one-time OS cost (~0.2-0.4 s, noisy) otherwise
+    dominates a single-digit-millisecond server startup.
+    """
+    if state.exists():
+        state.unlink()
+    proc = subprocess.Popen([str(binary), "-config", str(cfg), "-state", str(state)],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        deadline = time.time() + 6
+        while time.time() < deadline:
+            try:
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=1)
+                conn.request("GET", "/api/state", headers={"Authorization": f"Bearer {TOKEN}"})
+                resp = conn.getresponse()
+                resp.read()
+                conn.close()
+                if resp.status == 200:
+                    break
+            except Exception:
+                pass
+            time.sleep(0.005)
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+    if state.exists():
+        state.unlink()
+
+
 def measure(binary, port, label, tmpdir):
     cfg = tmpdir / f"{label}.toml"
     cfg.write_text(fixture_config(port))
     state = tmpdir / f"{label}-state.json"
     if state.exists():
         state.unlink()
+    warmup(binary, port, cfg, state)
     rss_samples = []
     stop = threading.Event()
     def sampler(pid):
@@ -236,7 +279,7 @@ def measure(binary, port, label, tmpdir):
                         break
             except Exception:
                 pass
-            time.sleep(0.03)
+            time.sleep(0.002)
         ready_t = ready_t or (time.perf_counter() - t_start)
         t_ready = time.perf_counter() - t_start
         time.sleep(0.6)
@@ -306,9 +349,15 @@ def build_binaries(tmpdir):
     return go_bin, blood_bin
 
 def main():
-    global UP_PORT
+    if len(sys.argv) >= 3 and sys.argv[1] == "--upstream":
+        # Standalone fixture server for bench_startup.py.
+        global UP_PORT
+        UP_PORT = int(sys.argv[2])
+        up = QuietThreadingHTTPServer(("127.0.0.1", UP_PORT), Upstream)
+        up.serve_forever()
+        return
     tmpdir = pathlib.Path(tempfile.mkdtemp(prefix="checkdiff-bench-"))
-    up = ThreadingHTTPServer(("127.0.0.1", 0), Upstream)
+    up = QuietThreadingHTTPServer(("127.0.0.1", 0), Upstream)
     UP_PORT = up.server_address[1]
     t = threading.Thread(target=up.serve_forever, daemon=True)
     t.start()
@@ -319,6 +368,14 @@ def main():
             "go": measure(go_bin, 19010, "go", tmpdir),
             "blood": measure(blood_bin, 19011, "blood", tmpdir),
         }
+        # Replace the single-run startup figures with alternating-trial
+        # medians from a separate-process upstream fixture.
+        import bench_startup
+        starts = bench_startup.run_comparison(go_bin, blood_bin, 7)
+        for label in ("go", "blood"):
+            results[label]["startup_ms"] = starts[label]["first_api_ms"]["median"]
+            results[label]["ready_ms"] = starts[label]["ready_ms"]["median"]
+            results[label]["startup_stats"] = starts[label]
         print(json.dumps(results, indent=2))
     finally:
         up.shutdown()

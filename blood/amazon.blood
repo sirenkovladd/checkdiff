@@ -1,0 +1,409 @@
+namespace checkdiff
+
+const AMAZON_UA: str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36"
+const AMAZON_MARKER: str = "/errors_page/validateCaptcha"
+
+fn amazon_add_header(move req: http.ClientRequest, name: str, value: str) -> http.ClientRequest fails { Err } {
+    match try req.with_header(name, value) {
+        .Ok(r) => r,
+        .Err(_) => fail Err.Server { text: "invalid amazon request header ${name}" },
+    }
+}
+
+fn amazon_origin(url: str) -> str {
+    let bs: [u8] = url
+    let sep = match std.text.find_sub_in(url, 0u64, bs.len(), "://") {
+        .Some(v) => v,
+        .None => return "",
+    }
+    let i = sep + 3u64
+    while i < bs.len() && bs[i] != '/' && bs[i] != '?' && bs[i] != '#' { i += 1u64 }
+    url[0u64..i].clone()
+}
+
+fn amazon_default_referer(url: str) -> str {
+    let origin = amazon_origin(url)
+    if origin.len() == 0u64 { "" } else { "${origin}/gp/css/order-history/".clone() }
+}
+
+fn amazon_get(url: str, cookies: str, referer: str) -> (u16, str, Vec<str>) needs { http.Client } fails { Err } {
+    let req = http.ClientRequest.get(url)
+    let headers: Vec<(str, str)> = [
+        ("User-Agent", AMAZON_UA),
+        ("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8"),
+        ("Accept-Language", "en-US,en;q=0.9"),
+        ("Cache-Control", "no-cache"),
+        ("Pragma", "no-cache"),
+        ("DNT", "1"),
+        ("Sec-Fetch-Dest", "document"),
+        ("Sec-Fetch-Mode", "navigate"),
+        ("Sec-Fetch-Site", "same-origin"),
+        ("Sec-Fetch-User", "?1"),
+        ("Sec-GPC", "1"),
+        ("Upgrade-Insecure-Requests", "1"),
+    ]
+    for h in headers {
+        let (k, v) = h
+        req = amazon_add_header(move req, k, v)?
+    }
+    if cookies.trim().len() > 0u64 {
+        req = amazon_add_header(move req, "Cookie", cookies.trim())?
+    }
+    if referer.trim().len() > 0u64 {
+        req = amazon_add_header(move req, "Referer", referer.trim())?
+    }
+    let resp = match try http.Client.execute(req) {
+        .Ok(r) => r,
+        .Err(e) => fail Err.Server { text: "GET ${url}: ${e.describe()}" },
+    }
+    let set_cookies = resp.headers.get_all("set-cookie")
+    (resp.status, bytes_text(resp.body), set_cookies)
+}
+
+fn update_cookie_header(cookies: str, set_cookies: Vec<str>) -> str {
+    let out = cookies.trim().clone()
+    for sc in set_cookies {
+        let bs: [u8] = sc
+        let cut = 0
+        while cut < bs.len() && bs[cut] != ';' { cut += 1u64 }
+        let pair = sc[0u64..cut].trim()
+        if pair.len() > 0u64 {
+            if out.len() > 0u64 { out = "${out}; ${pair}" } else { out = pair.clone() }
+        }
+    }
+    out
+}
+
+/// Find the closing `</tag>` matching an opening tag whose body starts at
+/// `inner_start`; returns (close_start, after_close).
+fn find_matching_close(s: str, tag: str, inner_start: u64) -> Option<(u64, u64)> {
+    let close_needle = "</${tag}>"
+    let depth = 1u64
+    let pos = inner_start
+    while pos < s.len() {
+        let next_open = tag_open_pos(s, tag, pos)
+        let next_close = match std.text.find_sub_in(s, pos, s.len(), close_needle) {
+            .Some(v) => v,
+            .None => s.len(),
+        }
+        if next_open >= s.len() && next_close >= s.len() { break }
+        if next_open < next_close {
+            let gt = match std.text.find_sub_in(s, next_open, s.len(), ">") {
+                .Some(v) => v,
+                .None => break,
+            }
+            // self-closing?
+            let self_closing = false
+            let k = gt
+            let kk = k
+            while kk > next_open {
+                kk -= 1u64
+                let c = s.byte(kk)
+                if c != ' ' && c != '\t' && c != '\n' && c != '\r' {
+                    self_closing = c == '/'
+                    break
+                }
+            }
+            if !self_closing { depth += 1u64 }
+            pos = gt + 1u64
+        } else {
+            depth -= 1u64
+            if depth == 0u64 {
+                return Option.Some((next_close, next_close + close_needle.len()))
+            }
+            pos = next_close + close_needle.len()
+        }
+    }
+    Option.None
+}
+
+fn class_has(attrs: str, token: str) -> bool {
+    let cls = html_attr(attrs, "class")
+    for t in cls.split_whitespace() {
+        if t == token { return true }
+    }
+    false
+}
+
+/// Find the first element with `tag` whose attrs satisfy the supplied predicate
+/// callback (tag open attrs -> bool); returns (attrs, inner).
+fn find_element(tag: str, s: str, pred: |str| -> bool) -> Option<(str, str)> {
+    let pos = 0u64
+    while pos < s.len() {
+        let open = tag_open_pos(s, tag, pos)
+        if open >= s.len() { return Option.None }
+        let gt = match std.text.find_sub_in(s, open, s.len(), ">") {
+            .Some(v) => v,
+            .None => return Option.None,
+        }
+        let attrs = slice_owned(s, open + 1u64 + tag.len(), gt)
+        if pred(attrs) {
+            match find_matching_close(s, tag, gt + 1u64) {
+                .Some(cl) => {
+                    let (close_start, _next) = cl
+                    return Option.Some((attrs.clone(), slice_owned(s, gt + 1u64, close_start)))
+                },
+                .None => return Option.None,
+            }
+        }
+        pos = gt + 1u64
+    }
+    Option.None
+}
+
+fn find_all_elements(tag: str, s: str, pred: |str| -> bool) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let pos = 0u64
+    while pos < s.len() {
+        let open = tag_open_pos(s, tag, pos)
+        if open >= s.len() { break }
+        let gt = match std.text.find_sub_in(s, open, s.len(), ">") {
+            .Some(v) => v,
+            .None => break,
+        }
+        let attrs = slice_owned(s, open + 1u64 + tag.len(), gt)
+        if pred(attrs) {
+            match find_matching_close(s, tag, gt + 1u64) {
+                .Some(cl) => {
+                    let (close_start, next_pos) = cl
+                    out.push((attrs, slice_owned(s, gt + 1u64, close_start)))
+                    pos = next_pos
+                },
+                .None => break,
+            }
+        } else {
+            pos = gt + 1u64
+        }
+    }
+    out
+}
+
+fn find_by_class_any(s: str, token: str) -> Option<str> {
+    // try div then span then h1/h2/h3 (milestone labels / product titles)
+    for tag in ["div", "span", "h1", "h2", "h3"] {
+        match find_element(tag, s, { attrs => class_has(attrs, token) }) {
+            .Some(x) => {
+                let (_attrs, inner) = x
+                let text = normalize_ws(decode_entities(strip_html_tags(inner)))
+                if text.len() > 0u64 { return Option.Some(text) }
+            },
+            .None => {},
+        }
+    }
+    Option.None
+}
+
+fn find_by_id_any(s: str, id: str) -> Option<str> {
+    for tag in ["div", "span"] {
+        let pos = 0u64
+        while pos < s.len() {
+            let open = tag_open_pos(s, tag, pos)
+            if open >= s.len() { break }
+            let gt = match std.text.find_sub_in(s, open, s.len(), ">") {
+                .Some(v) => v,
+                .None => break,
+            }
+            let attrs = slice_owned(s, open + 1u64 + tag.len(), gt)
+            if html_attr(attrs, "id") == id {
+                match find_matching_close(s, tag, gt + 1u64) {
+                    .Some(cl) => {
+                        let (close_start, next_pos) = cl
+                        let inner = slice_owned(s, gt + 1u64, close_start)
+                        let text = normalize_ws(decode_entities(strip_html_tags(inner)))
+                        if text.len() > 0u64 { return Option.Some(text) }
+                        pos = next_pos
+                    },
+                    .None => break,
+                }
+            } else {
+                pos = gt + 1u64
+            }
+        }
+    }
+    Option.None
+}
+
+fn find_milestones_div(html: str) -> Option<(str, str)> {
+    find_element("div", html, { attrs => html_attr(attrs, "role") == "list" && class_has(attrs, "pt-status-milestones") })
+}
+
+fn extract_step_count(aria: str) -> str {
+    let bs: [u8] = aria
+    let idx = match std.text.find_sub_in(aria, 0u64, bs.len(), "Step ") {
+        .Some(v) => v,
+        .None => return "",
+    }
+    let rest = aria[idx..]
+    let rb: [u8] = rest
+    let end = rb.len()
+    for j in 0..rb.len() {
+        if rb[j] == ';' || rb[j] == '.' { end = j; break }
+    }
+    rest[0u64..end].trim().clone()
+}
+
+fn parse_amazon_status(html: str) -> Option<(str, str)> {
+    let found = find_milestones_div(html)?
+    let (attrs, inner) = found
+    let aria = html_attr(attrs, "aria-label")
+    if aria.len() == 0u64 { return Option.None }
+    let milestones = find_all_elements("div", inner, { a => class_has(a, "pt-status-milestone") })
+    let current_step = ""
+    let current_percent = ""
+    let next_percent = ""
+    let saw = false
+    for m in milestones {
+        let (ma, mi) = m
+        let reached = html_attr(ma.clone(), "data-last-reached") == "true"
+        let pct = html_attr(ma, "data-percent-complete")
+        let label = match find_by_class_any(mi, "pt-status-milestone-label") {
+            .Some(v) => v,
+            .None => "",
+        }
+        if label.len() == 0u64 { continue }
+        if reached {
+            current_step = label
+            current_percent = pct
+            saw = true
+        } else if saw && next_percent.len() == 0u64 {
+            next_percent = pct
+        }
+    }
+    if current_step.len() == 0u64 { return Option.None }
+    let percent = if next_percent.len() > 0u64 { next_percent } else { current_percent }
+    let step_count = extract_step_count(aria.clone())
+    let value = current_step
+    if step_count.len() > 0u64 { value = "${value}; ${step_count}" }
+    if percent.len() > 0u64 { value = "${value} (${percent}%)" }
+    Option.Some((aria, value))
+}
+
+fn parse_amazon_product(html: str) -> Option<(str, str)> {
+    let availability = find_by_id_any(html, "availability")?
+    let title = match find_by_id_any(html, "productTitle") {
+        .Some(v) => v,
+        .None => "",
+    }
+    Option.Some((availability, title))
+}
+
+fn amazon_interstitial_url(page_url: str, body: str) -> Option<str> {
+    if !body.contains(AMAZON_MARKER) { return Option.None }
+    let form = find_element("form", body, { attrs => html_attr(attrs, "action").contains(AMAZON_MARKER) })
+    match form {
+        .None => return Option.None,
+        .Some(f) => {
+            let (attrs, inner) = f
+            let raw_action = html_attr(attrs, "action")
+            let pos = 0u64
+            let params: Vec<(str, str)> = []
+            while pos < inner.len() {
+                let open = tag_open_pos(inner, "input", pos)
+                if open >= inner.len() { break }
+                let gt = match std.text.find_sub_in(inner, open, inner.len(), ">") {
+                    .Some(v) => v,
+                    .None => break,
+                }
+                let iattrs = slice_owned(inner, open + 6u64, gt)
+                let name = html_attr(iattrs.clone(), "name")
+                if name.len() > 0u64 {
+                    let val = html_attr(iattrs, "value")
+                    let replaced = false
+                    for j in 0..params.len() {
+                        if params[j].0 == name {
+                            params[j] = (name.clone(), val.clone())
+                            replaced = true
+                            break
+                        }
+                    }
+                    if !replaced { params.push((name, val)) }
+                }
+                pos = gt + 1u64
+            }
+            let action = match std.text.find_sub_in(raw_action, 0u64, raw_action.len(), "?") {
+                .Some(q) => slice_owned(raw_action, 0u64, q),
+                .None => raw_action.clone(),
+            }
+            let origin = amazon_origin(page_url)
+            let base = if action.starts_with("http") {
+                action.clone()
+            } else if action.starts_with("/") {
+                "${origin}${action}"
+            } else {
+                "${origin}/${action}"
+            }
+            let out = std.bytes.Bytes.new()
+            out.push_str(base)
+            out.push_byte('?')
+            let first = true
+            for p in params {
+                let (k, v) = p
+                if !first { out.push_byte('&') }
+                first = false
+                out.push_str(percent_encode(k))
+                out.push_byte('=')
+                out.push_str(percent_encode(v))
+            }
+            Option.Some(out.to_str() ?? "")
+        },
+    }
+}
+
+pub fn fetch_amazon_full(s: Source, now_ns: i64) -> Vec<Item> needs { http.Client } fails { Err } {
+    let url = render_template(s.url, now_ns)
+    let referer = if s.referer.trim().len() > 0u64 {
+        s.referer.trim().clone()
+    } else if url.contains("ship-track") {
+        amazon_default_referer(url.clone())
+    } else {
+        ""
+    }
+    let first = amazon_get(url.clone(), s.cookies.clone(), referer.clone())?
+    let status = first.0
+    let body = first.1
+    let cookies = update_cookie_header(s.cookies.clone(), first.2)
+    if body.contains(AMAZON_MARKER) {
+        if amazon_interstitial_url(url.clone(), body.clone()) is .Some(clear_url) {
+            match try amazon_get(clear_url, cookies.clone(), "") {
+                .Ok((st2, _b2, sc2)) => {
+                    cookies = update_cookie_header(cookies, sc2)
+                    if st2 < 400 {
+                        match try amazon_get(url.clone(), cookies, referer) {
+                            .Ok((st3, b3, _sc3)) => {
+                                if st3 == 200u16 {
+                                    status = st3
+                                    body = b3
+                                }
+                            },
+                            .Err(_) => {},
+                        }
+                    }
+                },
+                .Err(_) => {},
+            }
+        }
+    }
+    if status != 200u16 {
+        fail Err.Server { text: "GET ${url}: HTTP ${status}" }
+    }
+    if find_milestones_div(body.clone()) is .Some(_) {
+        match parse_amazon_status(body.clone()) {
+            .Some(res) => {
+                let (aria, value) = res
+                let items: Vec<Item> = []
+                items.push(Item { id: value.clone(), title: value, body: aria, link: "" })
+                return items
+            },
+            .None => fail Err.Server { text: "could not identify current step (no data-last-reached=\"true\" milestone) (body ${body.len()} bytes)" },
+        }
+    }
+    match parse_amazon_product(body.clone()) {
+        .Some(res) => {
+            let (availability, title) = res
+            let items: Vec<Item> = []
+            items.push(Item { id: availability.clone(), title: availability, body: title, link: "" })
+            items
+        },
+        .None => fail Err.Server { text: "availability not found (page may require sign-in, show a captcha, or the HTML has changed) (body ${body.len()} bytes)" },
+    }
+}

@@ -137,6 +137,8 @@ pub struct Data {
     verbose: bool,
     pending: Map<str, bool>,
     inflight: Map<str, bool>,
+    env_vars: Vec<(str, str)>,
+    config_digest: str,
 }
 
 pub struct Item {
@@ -215,4 +217,15 @@ pub struct CheckOutcome {
 
 pub fn no_outcome() -> CheckOutcome {
     CheckOutcome { notify: false, n: new_notification(), server: "", topic: "" }
+}
+
+pub struct LlmSettings {
+    provider: str,
+    server: str,
+    model: str,
+    api_key_env: str,
+    api_key_file: str,
+    api_key_path: str,
+    max_tokens: i64,
+    env_vars: Vec<(str, str)>,
 }

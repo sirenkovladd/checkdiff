@@ -610,65 +610,6 @@ fn fetch_parcel(s: Source, now_ns: i64) -> Vec<Item> needs { http.Client } fails
     items
 }
 
-fn fetch_amazon(s: Source, now_ns: i64) -> Vec<Item> needs { http.Client } fails { Err } {
-    let rendered = render_template(s.url, now_ns)
-    let headers: Vec<(str, str)> = []
-    if s.cookies.len() > 0u64 { headers.push(("Cookie", s.cookies.clone())) }
-    if s.referer.len() > 0u64 { headers.push(("Referer", s.referer.clone())) }
-    let bytes = http_get_headers(rendered.clone(), "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8", headers)?
-    let text = bytes_text(bytes)
-    if text.contains("pt-status-milestones") {
-        let aria = find_attr_near(text.clone(), "pt-status-milestones", "aria-label")
-        if aria.len() == 0u64 {
-            fail Err.Server { text: "delivery status div has no aria-label" }
-        }
-        let items: Vec<Item> = []
-        items.push(Item { id: aria.clone(), title: aria.clone(), body: aria, link: "" })
-        return items
-    }
-    // product page: div id="availability"
-    let availability = find_div_text_by_id(text, "availability")
-    if availability.len() == 0u64 {
-        fail Err.Server { text: "availability not found (page may require sign-in, show a captcha, or the HTML has changed)" }
-    }
-    let items: Vec<Item> = []
-    items.push(Item { id: availability.clone(), title: availability, body: "", link: "" })
-    items
-}
-
-fn find_attr_near(text: str, needle: str, attr: str) -> str {
-    let bs: [u8] = text
-    let p = match std.text.find_sub_in(text, 0u64, bs.len(), needle) {
-        .Some(v) => v,
-        .None => return "",
-    }
-    let start = if p > 400u64 { p - 400u64 } else { 0u64 }
-    let end = if p + 400u64 < text.len() { p + 400u64 } else { text.len() }
-    let window = slice_owned(text, start, end)
-    let wb: [u8] = window
-    let pos = match std.text.find_sub_in(window, 0u64, wb.len(), attr) {
-        .Some(v) => v,
-        .None => return "",
-    }
-    let i = pos + attr.len()
-    let j = i
-    while j < wb.len() && wb[j] != '=' && wb[j] != ' ' { return "" }
-    let k = j
-    while k < wb.len() && (wb[k] == '=' || wb[k] == ' ' || wb[k] == '\t' || wb[k] == '\n') { k += 1u64 }
-    if k >= wb.len() { return "" }
-    let quote = wb[k]
-    if quote == '"' || quote == '\'' {
-        let vstart = k + 1u64
-        let vend = vstart
-        while vend < wb.len() && wb[vend] != quote { vend += 1u64 }
-        return slice_owned(window, vstart, vend)
-    }
-    let vstart = k
-    let vend = vstart
-    while vend < wb.len() && wb[vend] != ' ' && wb[vend] != '>' { vend += 1u64 }
-    slice_owned(window, vstart, vend)
-}
-
 fn strip_html_tags(s: str) -> str {
     let bs: [u8] = s
     let out = std.bytes.Bytes.new()
@@ -684,34 +625,6 @@ fn strip_html_tags(s: str) -> str {
     }
     out.to_str() ?? ""
 }
-
-fn find_div_text_by_id(text: str, id: str) -> str {
-    let needle = "id=\"${id}\""
-    let bs: [u8] = text
-    match std.text.find_sub_in(text, 0u64, bs.len(), needle) {
-        .None => "",
-        .Some(pos) => {
-            // find the enclosing '<div' before pos
-            let mut_start = pos
-            while mut_start > 0u64 && bs[mut_start] != '<' { mut_start -= 1u64 }
-            // find tag end '>'
-            let close = match std.text.find_sub_in(text, pos, bs.len(), ">") {
-                .Some(c) => c + 1u64,
-                .None => return "",
-            }
-            // find closing </div> (simple; assumes no nested div)
-            let end = match std.text.find_sub_in(text, close, bs.len(), "</div>") {
-                .Some(e) => e,
-                .None => bs.len(),
-            }
-            let raw = slice_owned(text, close, end)
-            let stripped = strip_html_tags(raw)
-            let decoded = decode_entities(stripped)
-            normalize_ws(decoded)
-        },
-    }
-}
-
 
 struct NfvlGame {
     date: str,
@@ -1451,7 +1364,7 @@ pub fn fetch_source(s: Source, now_ns: i64) -> Vec<Item> needs { http.Client, st
         "github_trending" => fetch_github_trending(s, now_ns)?,
         "costco" => fetch_costco(s, now_ns)?,
         "parcel" => fetch_parcel(s, now_ns)?,
-        "amazon" => fetch_amazon(s, now_ns)?,
+        "amazon" => fetch_amazon_full(s, now_ns)?,
         "nfvl" => fetch_nfvl(s, now_ns)?,
         "track17" => fetch_track17(s, now_ns)?,
         _ => fail Err.Server { text: "source type \"${s.type}\" is not implemented in the Blood build" },

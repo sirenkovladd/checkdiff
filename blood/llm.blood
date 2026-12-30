@@ -1,0 +1,259 @@
+namespace checkdiff
+
+fn trim_trailing_slash(s: str) -> str {
+    let t = s.trim()
+    if t.ends_with("/") {
+        return t[0u64..t.len() - 1u64].clone()
+    }
+    t.clone()
+}
+
+fn resolve_api_key(env_name: str, file_path: str, key_path: str, env_vars: Vec<(str, str)>) -> str needs { std.sys.Fs } {
+    if env_name.trim().len() > 0u64 {
+        let want = env_name.trim()
+        for pair in env_vars {
+            let (k, v) = pair
+            if k == want {
+                let t = v.trim().clone()
+                if t.len() > 0u64 { return t }
+            }
+        }
+    }
+    if file_path.trim().len() == 0u64 { return "" }
+    let bytes = match try std.sys.Fs.read(file_path.trim()) {
+        .Ok(b) => b,
+        .Err(_) => return "",
+    }
+    let text = bytes_text(bytes)
+    let trimmed = text.trim().clone()
+    if key_path.trim().len() > 0u64 {
+        let root = match try std.json.Value.parse(trimmed) {
+            .Ok(v) => v,
+            .Err(_) => return "",
+        }
+        match resolve_json_path(root, key_path.trim()) {
+            .Some(v) => {
+                if v.as_str() is .Some(s) {
+                    return s.trim().clone()
+                }
+            },
+            .None => {},
+        }
+        return ""
+    }
+    if trimmed.starts_with("{") {
+        match try std.json.Value.parse(trimmed.clone()) {
+            .Ok(root) => {
+                for k in ["api_key", "apiKey", "key", "token"] {
+                    match root.get_view(k) {
+                        .Some(v) => {
+                            if v.as_str() is .Some(s) {
+                                let t = s.trim().clone()
+                                if t.len() > 0u64 { return t }
+                            }
+                        },
+                        .None => {},
+                    }
+                }
+            },
+            .Err(_) => {},
+        }
+    }
+    trimmed
+}
+
+fn llm_session_id(source_name: str, page_url: str) -> str {
+    let h = std.crypto.Sha256.new()
+    h.update(source_name)
+    h.update("\n")
+    h.update(page_url)
+    let digest = h.finish()
+    let hex = std.enc.hex_str(digest)
+    "checkdiff-${hex[0u64..32u64]}"
+}
+
+fn prompt_truncate(s: str, max: u64) -> str {
+    let t = s.trim()
+    if t.len() <= max { return t.clone() }
+    let end = t.floor_char_boundary(max)
+    let out = std.text.with_capacity(end + 16u64)
+    out.push(t[0u64..end])
+    out.push("…(truncated)")
+    out
+}
+
+fn summarize_openai(server: str, model: str, api_key: str, session: str, system: str, user: str, max_tokens: i64) -> Option<str> needs { http.Client } {
+    let endpoint = "${trim_trailing_slash(server)}/chat/completions"
+    let body = std.bytes.Bytes.new()
+    body.push_str("{\"model\":")
+    push_json_string(mut body, model)
+    body.push_str(",\"messages\":[{\"role\":\"system\",\"content\":")
+    push_json_string(mut body, system)
+    body.push_str("},{\"role\":\"user\",\"content\":")
+    push_json_string(mut body, user)
+    body.push_str("}],\"max_tokens\":")
+    body.push_i64(max_tokens)
+    body.push_str(",\"temperature\":0.3}")
+    let payload = body.to_str() ?? "{}"
+    let headers: Vec<(str, str)> = [("x-opencode-session", session.clone())]
+    if api_key.len() > 0u64 { headers.push(("Authorization", "Bearer ${api_key}")) }
+    let bytes = match try http_post(endpoint, "application/json", payload, headers) {
+        .Ok(b) => b,
+        .Err(_) => return Option.None,
+    }
+    let root = match try std.json.Value.parse(bytes_text(bytes)) {
+        .Ok(v) => v,
+        .Err(_) => return Option.None,
+    }
+    match resolve_json_path(root, "choices[0].message.content") {
+        .Some(v) => {
+            if v.as_str() is .Some(s) {
+                let t = s.trim().clone()
+                if t.len() > 0u64 { return Option.Some(t) }
+            }
+        },
+        .None => {},
+    }
+    Option.None
+}
+
+fn summarize_responses(server: str, model: str, api_key: str, session: str, system: str, user: str, max_tokens: i64) -> Option<str> needs { http.Client } {
+    let endpoint = "${trim_trailing_slash(server)}/responses"
+    let budget = if max_tokens < 4096 { 4096i64 } else { max_tokens }
+    let body = std.bytes.Bytes.new()
+    body.push_str("{\"model\":")
+    push_json_string(mut body, model)
+    body.push_str(",\"instructions\":")
+    push_json_string(mut body, system)
+    body.push_str(",\"input\":")
+    push_json_string(mut body, user)
+    body.push_str(",\"max_output_tokens\":")
+    body.push_i64(budget)
+    body.push_byte('}')
+    let payload = body.to_str() ?? "{}"
+    let headers: Vec<(str, str)> = [("x-opencode-session", session.clone())]
+    if api_key.len() > 0u64 { headers.push(("Authorization", "Bearer ${api_key}")) }
+    let bytes = match try http_post(endpoint, "application/json", payload, headers) {
+        .Ok(b) => b,
+        .Err(_) => return Option.None,
+    }
+    let root = match try std.json.Value.parse(bytes_text(bytes)) {
+        .Ok(v) => v,
+        .Err(_) => return Option.None,
+    }
+    let mut_out = std.text.with_capacity(256u64)
+    let first = true
+    let output_node = resolve_json_path(root, "output") ?? std.json.Value.Null
+    if output_node is .List { items } {
+        for i in 0..items.len() {
+            let item = items[i].clone()
+            if jget_str(item.clone(), "type") != "message" { continue }
+            let content = resolve_json_path(item, "content") ?? std.json.Value.Null
+            if content is .List { items: blocks } {
+                for j in 0..blocks.len() {
+                    let blk = blocks[j].clone()
+                    if jget_str(blk.clone(), "type") == "output_text" {
+                        let txt = jget_str(blk, "text").trim().clone()
+                        if txt.len() > 0u64 {
+                            if !first { mut_out.push("\n") }
+                            first = false
+                            mut_out.push(txt)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let out = mut_out.trim().clone()
+    if out.len() > 0u64 { Option.Some(out) } else { Option.None }
+}
+
+fn summarize_anthropic(server: str, model: str, api_key: str, session: str, system: str, user: str, max_tokens: i64) -> Option<str> needs { http.Client } {
+    let endpoint = "${trim_trailing_slash(server)}/messages"
+    let body = std.bytes.Bytes.new()
+    body.push_str("{\"model\":")
+    push_json_string(mut body, model)
+    body.push_str(",\"max_tokens\":")
+    body.push_i64(max_tokens)
+    body.push_str(",\"system\":")
+    push_json_string(mut body, system)
+    body.push_str(",\"messages\":[{\"role\":\"user\",\"content\":")
+    push_json_string(mut body, user)
+    body.push_str("}]}")
+    let payload = body.to_str() ?? "{}"
+    let headers: Vec<(str, str)> = [
+        ("x-opencode-session", session.clone()),
+        ("anthropic-version", "2023-06-01"),
+    ]
+    if api_key.len() > 0u64 { headers.push(("x-api-key", api_key.clone())) }
+    let bytes = match try http_post(endpoint, "application/json", payload, headers) {
+        .Ok(b) => b,
+        .Err(_) => return Option.None,
+    }
+    let root = match try std.json.Value.parse(bytes_text(bytes)) {
+        .Ok(v) => v,
+        .Err(_) => return Option.None,
+    }
+    let out = std.text.with_capacity(256u64)
+    let first = true
+    let content = resolve_json_path(root, "content") ?? std.json.Value.Null
+    if content is .List { items } {
+        for i in 0..items.len() {
+            let blk = items[i].clone()
+            if jget_str(blk.clone(), "type") == "text" {
+                let txt = jget_str(blk, "text").trim().clone()
+                if txt.len() > 0u64 {
+                    if !first { out.push("\n") }
+                    first = false
+                    out.push(txt)
+                }
+            }
+        }
+    }
+    let trimmed = out.trim().clone()
+    if trimmed.len() > 0u64 { Option.Some(trimmed) } else { Option.None }
+}
+
+pub fn summarize_page_change(llm: LlmSettings, model_override: str, source_name: str, page_url: str, old_text: str, new_text: str, custom_prompt: str) -> Option<str> needs { http.Client, std.sys.Fs } {
+    let model = if model_override.trim().len() > 0u64 { model_override.trim().clone() } else { llm.model.trim().clone() }
+    if model.len() == 0u64 { return Option.None }
+    if llm.server.trim().len() == 0u64 { return Option.None }
+    let api_key = resolve_api_key(llm.api_key_env.clone(), llm.api_key_file.clone(), llm.api_key_path.clone(), llm.env_vars)
+    let system = "You summarize web page changes for a change-notification bot. Reply with 2-3 short sentences of plain text, no markdown headers, no bullet lists. Say what actually changed that matters to someone tracking this page (status flips like 'launching soon' to 'live', new dates, prices, availability, new entries). If nothing meaningful changed (only boilerplate, timestamps, ads, or rewording with the same facts), reply with exactly NO_MEANINGFUL_CHANGE and nothing else."
+    let old_t = prompt_truncate(old_text, 6000u64)
+    let new_t = prompt_truncate(new_text, 6000u64)
+    let user = std.text.with_capacity(old_t.len() + new_t.len() + source_name.len() + page_url.len() + 128u64)
+    user.push("Page: ${source_name} (${page_url})\n\nOLD TEXT:\n${old_t}\n\nNEW TEXT:\n${new_t}")
+    if custom_prompt.trim().len() > 0u64 {
+        user.push("\n\nExtra instruction from the user: ${custom_prompt.trim()}")
+    }
+    user.push("\n\nSummarize the meaningful change in 2-3 sentences:")
+    let session = llm_session_id(source_name, page_url)
+    let max_tokens = if llm.max_tokens <= 0 { 300i64 } else { llm.max_tokens }
+    let provider = if llm.provider.trim().len() > 0u64 { llm.provider.trim().clone() } else { "openai" }
+    if provider == "anthropic" {
+        summarize_anthropic(llm.server, model, api_key, session, system, user, max_tokens)
+    } else if provider == "responses" {
+        summarize_responses(llm.server, model, api_key, session, system, user, max_tokens)
+    } else {
+        summarize_openai(llm.server, model, api_key, session, system, user, max_tokens)
+    }
+}
+
+pub fn is_no_meaningful_change(summary: str) -> bool {
+    let t = summary.trim()
+    if t.len() == 0u64 { return false }
+    if std.text.ascii_upper_str(t).contains("NO_MEANINGFUL_CHANGE") { return true }
+    let lower = std.text.ascii_lower_str(t).clone()
+    let prefixes = ["no meaningful change", "no significant change", "no material change", "no substantive change", "nothing meaningful", "nothing significant", "nothing changed", "no change", "no changes", "only boilerplate"]
+    let mut_matched = false
+    for p in prefixes {
+        if lower.starts_with(p) { mut_matched = true; break }
+    }
+    if !mut_matched { return false }
+    let contrasts = [" but ", " however", " although ", " though ", " except ", " apart from", " on the other hand", "; but", "—but", "— but"]
+    for c in contrasts {
+        if lower.contains(c) { return false }
+    }
+    true
+}

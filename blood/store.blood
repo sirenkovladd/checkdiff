@@ -15,6 +15,8 @@ pub service Store {
     fn api_rotate_token() -> str fails { Err }
     fn due_count() -> u64
     fn run_one_due() -> ()
+    fn reload_if_changed() -> ()
+    fn flush_state() -> ()
 }
 
 fn save_config_file(path: str, cfg: Config) needs { std.sys.Fs } fails { Err } {
@@ -155,7 +157,6 @@ fn apply_fetch_error(mut d: Data, s: Source, msg: str, now_str: str, next_run: s
         .None => "",
     }
     record_error(mut d.state, s.id, now_str, next_run, msg.clone())
-    let _ = try save_state_file(d.state_path, d.state)
     if msg != prev {
         make_error_outcome(d, s, msg)
     } else {
@@ -167,8 +168,7 @@ fn apply_fetch_success(mut d: Data, s: Source, items: Vec<Item>, now_str: str, n
     let first_run = d.state.sources.get_view(s.id) is .None
     if first_run {
         remember(mut d.state, s.id, items, now_str, next_run, 0, 0, "")
-        let _ = try save_state_file(d.state_path, d.state)
-        return no_outcome()
+            return no_outcome()
     }
     let added: Vec<Item> = []
     let removed: Vec<Item> = []
@@ -198,19 +198,86 @@ fn apply_fetch_success(mut d: Data, s: Source, items: Vec<Item>, now_str: str, n
     }
     if s.ignore_removals && na == 0u64 && nr > 0u64 {
         remember(mut d.state, s.id, items, now_str, next_run, 0, nr, "")
-        let _ = try save_state_file(d.state_path, d.state)
-        return no_outcome()
+            return no_outcome()
     }
     if na == 0u64 && nr == 0u64 {
         remember(mut d.state, s.id, items, now_str, next_run, 0, 0, "")
-        let _ = try save_state_file(d.state_path, d.state)
-        return no_outcome()
+            return no_outcome()
     }
     let n = format_source(s, added, notify_removed)
     remember(mut d.state, s.id, items, now_str, next_run, na, nr, "")
-    let _ = try save_state_file(d.state_path, d.state)
     let topic = source_resolved_topic(s, d.config.ntfy_topic)
     CheckOutcome { notify: true, n: n, server: d.config.ntfy_server.clone(), topic: topic }
+}
+
+fn read_llm_settings(shared: std.sync.Shared<std.sync.Mutex<Data>>) -> LlmSettings {
+    std.sync.Shared.with_mutex(shared, { d => LlmSettings {
+        provider: d.config.llm_provider.clone(),
+        server: d.config.llm_server.clone(),
+        model: d.config.llm_model.clone(),
+        api_key_env: d.config.llm_api_key_env.clone(),
+        api_key_file: d.config.llm_api_key_file.clone(),
+        api_key_path: d.config.llm_api_key_path.clone(),
+        max_tokens: d.config.llm_max_tokens,
+        env_vars: d.env_vars.clone(),
+    } })
+}
+
+fn apply_page_llm_changed(mut d: Data, s: Source, items: Vec<Item>, old_val: str, new_val: str, now_str: str, next_run: str, summary: Option<str>) -> CheckOutcome needs { std.sys.Fs } {
+    let n = new_notification()
+    let mut_suppress = false
+    if summary is .Some(sm) {
+        if is_no_meaningful_change(sm) {
+            mut_suppress = true
+        } else {
+            n.title = "🔔 ${s.name}: update"
+            n.body = sm.trim().clone()
+            n.priority = "default"
+            n.tags = "loudspeaker"
+            n.click = if s.link.trim().len() > 0u64 { s.link.trim().clone() } else { s.url.clone() }
+        }
+    } else {
+        let added: Vec<Item> = [Item { id: new_val.clone(), title: new_val.clone(), body: "", link: "" }]
+        let removed: Vec<Item> = [Item { id: old_val.clone(), title: old_val.clone(), body: "", link: "" }]
+        let fallback = format_source(s, added, removed)
+        n.title = fallback.title
+        n.body = fallback.body
+        n.priority = fallback.priority
+        n.tags = fallback.tags
+        n.click = fallback.click
+    }
+    remember(mut d.state, s.id, items, now_str, next_run, 1, 1, "")
+    if mut_suppress || (n.title.len() == 0u64 && n.body.len() == 0u64) {
+        return no_outcome()
+    }
+    let topic = source_resolved_topic(s, d.config.ntfy_topic)
+    CheckOutcome { notify: true, n: n, server: d.config.ntfy_server.clone(), topic: topic }
+}
+
+fn run_page_llm_check(shared: std.sync.Shared<std.sync.Mutex<Data>>, s: Source, items: Vec<Item>, now_str: str, next_run: str) needs { std.sys.Fs, http.Client } {
+    let snap = std.sync.Shared.with_mutex(shared, { d => {
+        let first_run = d.state.sources.get_view(s.id) is .None
+        let old_text = ""
+        if d.state.sources.get_view(s.id) is .Some(ss) {
+            for k in ss.items.keys_view() {
+                old_text = k.clone()
+                break
+            }
+        }
+        (first_run, old_text)
+    } })
+    let (first_run, old_val) = snap
+    let new_val = if items.len() > 0u64 { items[0].id.clone() } else { "" }
+    if first_run || old_val == new_val {
+        let out = std.sync.Shared.with_mutex(shared, { mut d => apply_fetch_success(mut d, s, items, now_str, next_run) })
+        publish_outcome(out)
+        return
+    }
+    let llm = read_llm_settings(shared)
+    let page_url = if s.link.trim().len() > 0u64 { s.link.trim().clone() } else { s.url.clone() }
+    let summary = summarize_page_change(llm, s.llm_model.clone(), s.name.clone(), page_url, old_val.clone(), new_val.clone(), s.prompt.clone())
+    let out = std.sync.Shared.with_mutex(shared, { mut d => apply_page_llm_changed(mut d, s, items, old_val, new_val, now_str, next_run, summary) })
+    publish_outcome(out)
 }
 
 fn run_check_body(shared: std.sync.Shared<std.sync.Mutex<Data>>, s: Source) needs { std.sys.Fs, std.sys.Clock, http.Client, std.sys.Process } {
@@ -231,8 +298,12 @@ fn run_check_body(shared: std.sync.Shared<std.sync.Mutex<Data>>, s: Source) need
     let fetched = try fetch_source(clone_source(s), now_ns)
     match fetched {
         .Ok(items) => {
-            let out = std.sync.Shared.with_mutex(shared, { mut d => apply_fetch_success(mut d, s, items, now_str, next_run) })
-            publish_outcome(out)
+            if s.type == "page_llm" {
+                run_page_llm_check(shared, s, items, now_str, next_run)
+            } else {
+                let out = std.sync.Shared.with_mutex(shared, { mut d => apply_fetch_success(mut d, s, items, now_str, next_run) })
+                publish_outcome(out)
+            }
         },
         .Err(e) => {
             let msg = err_text(e)
@@ -283,6 +354,52 @@ fn locked_claim_due(mut d: Data, now_ts: std.time.Timestamp) -> Option<Source> {
         i += 1u64
     }
     Option.None
+}
+
+fn sha256_hex_str(s: str) -> str {
+    let digest = std.crypto.sha256(std.bytes.of_str(s))
+    std.enc.hex_str(digest)
+}
+
+fn config_file_changed(shared: std.sync.Shared<std.sync.Mutex<Data>>) -> () needs { std.sys.Fs } {
+    let path = std.sync.Shared.with_mutex(shared, { d => d.config_path.clone() })
+    let bytes = match try std.sys.Fs.read(path) {
+        .Ok(b) => b,
+        .Err(_) => return,
+    }
+    let text = bytes_text(bytes)
+    let digest = sha256_hex_str(text.clone())
+    let same = std.sync.Shared.with_mutex(shared, { d => d.config_digest == digest })
+    if same { return }
+    let parsed = match try parse_config(text) {
+        .Ok(c) => c,
+        .Err(_) => {
+            std.sync.Shared.with_mutex(shared, { mut d => { d.config_digest = digest } })
+            return
+        },
+    }
+    let valid = true
+    for s in parsed.sources {
+        match try validate_source(s) {
+            .Ok(_) => {},
+            .Err(_) => { valid = false; break },
+        }
+    }
+    if !valid {
+        std.sync.Shared.with_mutex(shared, { mut d => { d.config_digest = digest } })
+        return
+    }
+    std.sync.Shared.with_mutex(shared, { mut d => {
+        let ids: Vec<str> = []
+        for s in parsed.sources { ids.push(s.id.clone()) }
+        let stale: Vec<str> = []
+        for id in d.state.sources.keys_view() {
+            if !ids.contains(id) { stale.push(id.clone()) }
+        }
+        for id in stale { let _ = d.state.sources.remove(id) }
+        d.config = parsed
+        d.config_digest = digest
+    } })
 }
 
 layer Store.Handle(move shared: std.sync.Shared<std.sync.Mutex<Data>>): Store needs { std.sys.Fs, std.sys.Clock, http.Client, std.sys.Process, std.sys.Random } {
@@ -411,5 +528,15 @@ layer Store.Handle(move shared: std.sync.Shared<std.sync.Mutex<Data>>): Store ne
             .Some(s) => run_check_shared(shared, s),
             .None => {},
         }
+    }
+
+    fn reload_if_changed() -> () {
+        config_file_changed(shared)
+    }
+
+    fn flush_state() -> () {
+        std.sync.Shared.with_mutex(shared, { mut d => {
+            let _ = try save_state_file(d.state_path, d.state)
+        } })
     }
 }
