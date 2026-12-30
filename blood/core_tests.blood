@@ -118,7 +118,7 @@ test "amazon parsers extract milestone status and product availability" {
     assert !url.contains("amzn=1&")
 }
 
-test "LLM no-meaningful-change detection matches Go heuristic" {
+test "LLM no-meaningful-change detection heuristic" {
     assert is_no_meaningful_change("NO_MEANINGFUL_CHANGE")
     assert is_no_meaningful_change("  no meaningful change.  ")
     assert is_no_meaningful_change("No significant change — only boilerplate timestamps.")

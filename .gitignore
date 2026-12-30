@@ -1,6 +1,3 @@
 /bin/
-/com.checkdiff.plist
-*.test
-*.out
+/blood/__pycache__/
 /docs/superpowers/
-/checkdiff

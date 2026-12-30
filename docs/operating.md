@@ -7,17 +7,24 @@ the code.
 ## The instance
 
 - **URL**: `https://checkdiff.sirenko.ca/`
+- **Host**: `luiscup` (`66.42.73.12`, Linux x86-64). The deployed
+  daemon is the static Blood binary at `~/bin/checkdiff`, run by the
+  systemd user service `checkdiff.service` with
+  `Environment=BLOOD_THREADS=32`.
 - **Reverse proxy**: Traefik (`/etc/traefik/dynamic/checkdiff.yml`
   on the server) forwards to `127.0.0.1:8765` (the daemon's
   `[web] listen`).
 - **Access restriction**: Tailscale CGNAT range +
   `216.180.67.170/32` (the user's home/office). You cannot reach
   the URL from arbitrary networks.
+- **Files**: config `~/.config/checkdiff/config.toml`; state
+  `~/.local/share/checkdiff/state.json`.
 
 ## Authentication
 
-Every request carries the bearer token from the server-side
-config. Get it without printing it (it is a credential):
+Every `/api/*` request carries the bearer token from the server-side
+config. Static UI assets are served without auth so the sign-in page
+can load. Get the token without printing it (it is a credential):
 
 ```sh
 TOKEN=$(scripts/checkdiff-api token)
@@ -29,7 +36,8 @@ for you and honours `CHECKDIFF_TOKEN` when already set.
 
 Rotate with `POST /api/rotate-token`, which returns the new
 token and updates the config in one step. Afterwards, update the
-browser's `localStorage` key `checkdiff.token` to match.
+browser's `localStorage` key `checkdiff.token` to match (or sign in
+again with the new token).
 
 ## Use the script, not curl
 
@@ -43,9 +51,9 @@ scripts/checkdiff-api source <id>        # one source's config as JSON
 scripts/checkdiff-api state [id]         # runtime state (truncated)
 scripts/checkdiff-api overview           # errors first, then all sources
 scripts/checkdiff-api content <id>       # what the "View" dialog shows
-scripts/checkdiff-api probe <id|url>     # can this be fetched? (see below)
 scripts/checkdiff-api run <id>           # trigger an immediate check
 scripts/checkdiff-api logs -n 100 <pat>  # server journal
+scripts/checkdiff-api status             # systemd status
 ```
 
 `--json` passes the raw API body through; `--full` stops `state`
@@ -61,7 +69,7 @@ Raw curl is still fine for external consumers; the endpoints are
 ## Inspecting state
 
 `GET /api/state` is a flat object keyed by source id:
-`{"<id>": {"items_seen": {...}, "items_count": N, "last_run": "...", "last_error": "", ...}}`.
+`{"<id>": {"items_seen": {...}, "items_count": N, "last_run": "...", "next_run": "...", "last_error": "", ...}}`.
 `last_error` is the first thing to read when a source misbehaves.
 
 `GET /api/sources/<id>/content` shapes by type:
@@ -75,7 +83,9 @@ Raw curl is still fine for external consumers; the endpoints are
 polls every 5s. `config.web.token` is masked to `"****"`.
 
 `GET /api/sources` is the source of truth for configuration; the
-TOML on the server is just its serialised form.
+TOML on the server is just its serialised form. The daemon also
+maintains state: checks update in memory and flush to disk once per
+scheduler batch; shutdown writes the top-level `last_run`.
 
 ## Adding a source
 
@@ -83,15 +93,17 @@ TOML on the server is just its serialised form.
 so a malformed source returns 400 and the config is untouched.
 
 ```sh
-cat > /tmp/src.json <<'EOF'
+cat > /tmp/src.json <<'JSON'
 {"id":"my-new-source","name":"My new source","type":"json",
  "url":"https://example.com/api","check_interval":"30m","enabled":true}
-EOF
+JSON
 scripts/checkdiff-api create /tmp/src.json
 ```
 
 The `id` is the lookup key — a stable, URL-safe slug. The daemon
-rejects duplicates with 400.
+rejects duplicates with 400. The in-memory config is updated
+immediately; the scheduler picks up the source on its next tick
+(≤100 ms).
 
 ## Updating a source
 
@@ -123,18 +135,17 @@ urllib.request.urlopen(req).read()
 ## Removing a source
 
 `DELETE /api/sources/<id>` → 204, or 404 for an unknown id. The
-source's `items_seen` baseline is pruned too, so re-adding the
-same id starts clean instead of flooding "new item" notifications.
+source's state is pruned too, so re-adding the same id starts clean
+instead of flooding "new item" notifications (the same pruning runs
+on config reload/startup for orphan state entries).
 
 ## Triggering an immediate check
 
-`POST /api/sources/<id>/run` → 202. Non-blocking; a request while
-a check is in flight is coalesced silently.
-
-It is safe to call immediately after a create or update: the
-runner is spawned by the config reload that follows the write,
-and the endpoint waits for it (up to 2s) rather than returning a
-spurious 404.
+`POST /api/sources/<id>/run` → 202 for an enabled source. It sets a
+pending flag; the background scheduler dispatches the check on its
+next tick (≤100 ms). A request while a check is in flight is coalesced
+silently. The source must exist in the current in-memory config
+(create/update applies immediately).
 
 ## Settings and the on-disk config
 
@@ -149,64 +160,67 @@ curl -sS -X PUT -H "Authorization: Bearer $TOKEN" \
   https://checkdiff.sirenko.ca/api/settings
 ```
 
-`web.token` and `web.listen` apply immediately; other changes
-apply on the next config reload. Omit `web.token` to leave it
-alone; set it to `""` to disable the web UI entirely.
+`web.token` applies immediately. `web.listen` changes trigger a
+graceful drain and rebind of the HTTP listener (≤0.2 s tick + 0.5 s
+drain). Omitting `web.token` leaves it unchanged; setting it to `""`
+makes subsequent API requests return 401 (the listener stays bound;
+restore a non-empty token to regain access).
 
-The API and the TOML stay in sync: API call → in-memory update →
-`config.WriteFile` → fsnotify → `config.Load` → `daemon.Reload`.
-Editing `~/.config/checkdiff/config.toml` by hand works the same
-way, except it skips per-source validation — a bad edit makes the
-whole config fail to load, and the daemon keeps the previous one.
+API calls update in memory and write `config.toml`; the 1-second
+polling watcher reloads the file (source/settings changes apply live
+without a restart, removed-source state is pruned, invalid edits are
+ignored and the previous config stays active). Hand edits to
+`~/.config/checkdiff/config.toml` work the same way, except they skip
+per-source validation before the file is parsed.
 
-## Troubleshooting: a source returns 403, or the page looks wrong
+## Troubleshooting: a source fails or returns 403
 
-Bot protection is the single most common cause of a dead source,
-and header tweaks do not fix it. Run the probe first — it fetches
-with the same plain Go client the fetchers use and runs the real
-extractor:
+Start with the state and recent logs:
 
 ```sh
-scripts/checkdiff-api probe openprinter          # resolve id → url/type/selector
-scripts/checkdiff-api probe https://example.com/page
+scripts/checkdiff-api state <id>
+scripts/checkdiff-api logs -n 100 <id>
 ```
 
-Read the verdict:
+`last_error` and the `-v` journal lines show the actual fetch result:
+HTTP status, `no matching elements for selector`, missing cookies, or
+a parser failure. Trigger a fresh check and re-read state:
 
-| probe says                                   | meaning / next step                                                                                   |
-| -------------------------------------------- | ----------------------------------------------------------------------------------------------------- |
-| `NOT pollable as-is` + a challenge vendor    | The site cannot be polled. Find a URL that serves the same signal without the challenge.                |
-| `reachable, but the extractor found nothing` | The fetch works and the selector is wrong (or the markup changed). Fix `selector`.                     |
-| `pollable`                                   | Good; the source should fetch. If the daemon still errors, compare its config (`source <id>`).          |
+```sh
+scripts/checkdiff-api run <id>
+scripts/checkdiff-api state <id>
+```
+
+Bot protection is the most common cause of a dead source, and header
+tweaks do not fix it. Blood fetchers report the HTTP status/error (it
+does not currently fingerprint challenge vendors); a `403`, sign-in
+redirect, or empty extracted content usually means the page is behind
+a JavaScript challenge or requires session cookies. Check whether the
+URL still yields the signal in a normal browser; if it requires JS or
+a captcha, look for a JSON API or a replacement URL that carries the
+same signal. Use `scripts/checkdiff-api content <id>` to see what the
+extractor currently sees.
 
 An Amazon source reporting `availability not found` on a ~4 KB body is
-not a captcha and needs no cookies: it is the "continue shopping" bot
-check, which the `amazon` fetcher now clears on its own (see
-`source/amazon.go`). Real captchas and sign-in redirects still need
-`cookies`.
+usually the "continue shopping" bot-check, which the `amazon` fetcher
+clears on its own (`blood/amazon.blood`). Real captchas and sign-in
+redirects still need `cookies`.
 
-A challenge fingerprint (`Cloudflare`, `AWS WAF`, `Kasada`,
-`DataDome`, `Akamai`, …) means JavaScript is required and no
-`User-Agent`, `Accept`, or `Referer` combination will get past it.
-The scraping fetchers say so themselves: a blocked `GET` names the
-vendor instead of returning a bare `403 Forbidden` (see
-`source/challenge.go`).
-Real precedents in this repo: `amazon` needs session cookies,
-`nfvl` POSTs a form behind AWS WAF, `costco` uses a typeahead API
-behind Kasada, and a Crowd Supply campaign page is behind a
-Cloudflare managed challenge.
+Known cases in this deployment: `amazon` needs session cookies;
+`nfvl` POSTs a form behind AWS WAF; `costco` uses a typeahead API
+behind Kasada; `17track` needs the logged-in `.17track.net` Cookie
+header; a Crowd Supply campaign page was behind a Cloudflare managed
+challenge, so the source was pointed at `opentools.studio`, which
+mirrors the campaign state.
 
 **Swapping in a replacement URL.** When the original page is
 blocked, prefer the vendor's own site or another feed carrying
-the same signal (e.g. a campaign page behind Cloudflare →
-`opentools.studio`, which mirrors the campaign state).
-
-Then **`delete` and `create`** rather than `update`. A different
-URL means a different page body, so `PUT` would diff two
-unrelated documents and fire a "content changed" notification;
-delete drops the old baseline, and the recreated source records a
-quiet first baseline. Verify with `scripts/checkdiff-api state <id>`
-— `items_count: 1`, no `last_error`.
+the same signal. Then **`delete` and `create`** rather than `update`:
+a different URL means a different page body, so `PUT` would diff two
+unrelated documents and fire a "content changed" notification; delete
+drops the old baseline, and the recreated source records a quiet first
+baseline. Verify with `scripts/checkdiff-api state <id>` —
+`items_count` ≥ 1, no `last_error`.
 
 Large pages: never pull an MB-scale page into agent context —
 `curl -sS -L --compressed -o /tmp/page.html <url>`, then grep or
@@ -214,32 +228,34 @@ script the needle out of the saved file.
 
 ## Source types reference
 
-| type              | key fields                                                                                     |
-| ----------------- | ---------------------------------------------------------------------------------------------- |
-| `github_file`     | `owner`, `repo`, `ref` (default "HEAD"), `path` — uses `gh api`                                |
-| `html`            | `selector` (default "h3") — `tag` or `tag.class1.class2`                                       |
-| `json`            | `items_path` (default "data"), `id_field` (default "id"), `title_field` (default "name"), `link_field` |
-| `json_value`      | `path` — dot-separated JSON path to a scalar                                                   |
-| `amazon`          | `cookies` (required for a live session), `referer` (default: order history on the same host)   |
-| `costco`          | search URL with a `keyword` param — watches the typeahead suggestions                          |
-| `github_trending` | `url` is the trending page; `forget_after` (default 720h) bounds the seen-cache                |
-| `nfvl`            | `league_id`, `team_id`, `client_id` (default 2768) — esportsdesk schedule                      |
-| `track17`         | 17TRACK buyer account watcher; `cookies` (required, logged-in admin.17track.net Cookie header), `url` defaults to the buyer shipment page, `link` optional — every attached parcel's events/status/memo notify |
-| `page_llm`        | `selector` (default "main"), `prompt`, `llm_model` — one LLM summary per content change        |
+| type | key fields |
+| --- | --- |
+| `github_file` | `owner`, `repo`, `ref` (default `HEAD`), `path` — uses `gh api`; optional `-gh` binary on the CLI |
+| `html` | `selector` (default `h3`) — `tag` or `tag.class1.class2` |
+| `json` | `items_path` (default `data`), `id_field` (default `id`), `title_field` (default `name`), `link_field` |
+| `json_value` | `path` — dot-separated JSON path to a scalar |
+| `amazon` | `cookies` (required for a live tracking session), `referer` (default: order history on the same host); product pages work without cookies |
+| `costco` | search URL with a `keyword` param — watches typeahead suggestions |
+| `github_trending` | `url` is the trending page; `forget_after` (default `720h`) bounds the sliding seen-cache |
+| `nfvl` | `league_id`, `team_id`, `client_id` (default `2768`) — esportsdesk schedule |
+| `parcel` | `tracking_no` (comma/newline separated), `server_name` (default `shipper.ubismartparcel.com`) |
+| `track17` | 17TRACK buyer account watcher; `cookies` (required, logged-in admin.17track.net Cookie header), `url` defaults to the buyer shipment page, `link` optional — events, status, memo, and parcel-added markers |
+| `page_llm` | `selector` (default `main`), `prompt`, `llm_model` — one LLM summary per meaningful content change |
 
-All types accept `url`, `check_interval` (Go duration ≥ 15s or a
-5-field cron), `enabled`, `link`, `topic`, `ignore_removals`,
-`hide_source`. Full schema: `source/source.go`.
+All types accept `url`, `check_interval` (duration ≥ 15s or a 5-field
+cron expression), `enabled`, `link`, `topic`, `ignore_removals`,
+`hide_source`. Schema lives in `blood/types.blood` and
+`blood/config.blood`.
 
 ## Notification shape
 
-Every diff produces a `source.Notification`
-(`source/source.go`): `Title`, `Body`, `Priority` (`default`, or
-`high` for a 5+ item diff), `Tags` (e.g. `loudspeaker`), `Click`.
-`notify` maps these to ntfy headers. Keep `Body` readable as both
-plain text and Markdown — a link in it is tappable in the ntfy UI.
+Every diff produces a `Notification` (`blood/types.blood`, formatted
+in `blood/format.blood`): `title`, `body`, `priority` (`default`, or
+`high` for a 5+ item diff), `tags` (e.g. `loudspeaker`), and `click`.
+`blood/notify.blood` maps these to ntfy headers. Keep `body` readable
+as both plain text and Markdown — a link in it is tappable in the ntfy
+UI.
 
-An empty `Notification` (no title, no body) means **suppress**:
-`check.One` still advances the baseline but publishes nothing.
-That is how `page_llm` swallows boilerplate churn the LLM judged
-meaningless.
+An empty notification (no title and no body) means **suppress**: the
+baseline still advances but nothing is published. That is how
+`page_llm` swallows boilerplate churn the LLM judged meaningless.

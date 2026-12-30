@@ -1,30 +1,32 @@
-# Go vs Blood comparison
+# Go vs Blood benchmark (historical)
 
-Measured 2026-12-30 on macOS 26.6.2 (arm64), Go 1.27.5, Blood 0.0.27.
-Both binaries were built from the `blood-rewrite` branch and run
-against the same local fixture. Linux numbers were measured the same
-day on `luiscup` (Linux 5.15 x86-64), the checkdiff production host;
-the production Go daemon was left running and untouched.
+Measured 2026-12-30 on macOS 26.6.2 (arm64), Go 1.27.5, Blood 0.0.27,
+before the Go implementation was removed from `main`. Both binaries
+were built from the `blood-rewrite` branch and run against the same
+local fixture. Linux numbers were measured the same day on `luiscup`
+(Linux 5.15 x86-64), the checkdiff production host; the production Go
+daemon was left running and untouched. The benchmark scripts went with
+the Go implementation; Go source remains in git history at `33833fc`.
 
 ## Method
 
-`bench_compare.py`: 12 enabled sources (5 × `json`, 3 × `html`,
+Historical 12-source benchmark (5 × `json`, 3 × `html`,
 2 × `json_value`, 2 × `page_llm`) against a local HTTP upstream,
 15 s interval, empty state, local ntfy endpoint. Measurements:
 
 - binary size of the release build
 - startup until `/api/state` first answers, and until the first
-  12-source check round has recorded items (medians from
-  `bench_startup.py`: 12 sources, 7 alternating-order trials per
-  binary, fresh port and state each trial, upstream in a separate
-  process, one discarded warm-up launch per binary)
+  12-source check round has recorded items (medians from 7
+  alternating-order trials per binary, fresh port and state each
+  trial, upstream in a separate process, one discarded warm-up launch
+  per binary)
 - idle RSS after the first round
 - peak RSS while serving `ab -n 3000 -c 32` on `/api/overview` and
   `ab -n 1500 -c 32` on `/app.js`
 - server CPU time from `ps -o time=` (user+sys)
 - waiting for the second scheduled round (15 s interval)
 
-`bench_slow.py`: 8 `json` sources whose upstream sleeps 200 ms per
+Slow-source fixture: 8 `json` sources whose upstream sleeps 200 ms per
 response; a poller hits `/api/overview` every 20 ms. Nine alternating
 trials, reporting medians.
 
@@ -76,8 +78,8 @@ production `checkdiff` service was not touched.
   source trigger, and ntfy change notification all passed.
 - Size: Go Linux build 12,836,666 B (12.24 MiB) vs Blood 3,273,760 B
   (3.12 MiB), **−74.5%**.
-- Startup comparison (`bench_startup.py`, 7 alternating trials,
-  12-source fixture, separate upstream process):
+- Startup comparison (7 alternating trials, 12-source fixture,
+  separate upstream process):
 
 | Metric | Go | Blood | Difference |
 | --- | ---: | ---: | ---: |
@@ -145,24 +147,11 @@ hot reload (including `web.listen` rebind), first-run config
 generation, state v1 migration/pruning/`last_run`, trending sliding
 TTL, track17 event sorting, `-gh`, `-v`, and a tested Linux binary.
 
-Remaining caveats before merging: Blood is pre-alpha 0.0.27 with
-unaudited TLS/crypto; its Amazon and HTML parsers are heuristic
-scanners rather than a full DOM parser, so future Amazon/GitHub markup
-changes may differ from Go's parser; the worker pool is bounded by
-`PoolTasks` width (`BLOOD_THREADS`, default CPU count) rather than
-unbounded goroutines; and it should be tested against the real
-deployment config/state before merging. It is still not deployed or
-merged: production remains the Go daemon.
-
-## Reproduce
-
-```sh
-cd ~/code/checkdiff
-go build -trimpath -o bin/checkdiff .
-export PATH="$HOME/.local/blood:$PATH"
-(cd blood && blood build --release -o /tmp/checkdiff-blood-release)
-python3 blood/bench_compare.py
-python3 blood/bench_startup.py bin/checkdiff /tmp/checkdiff-blood-release 11
-python3 blood/bench_slow.py bin/checkdiff /tmp/checkdiff-blood-release 9
-(cd blood && ./build-linux.sh /tmp/checkdiff-blood-linux)
-```
+This benchmark was measured before the Go implementation was removed.
+Blood was subsequently merged to `main` and deployed to production on
+2026-12-30 after validation against copies of the live config/state.
+Remaining caveats: Blood is pre-alpha 0.0.27 with unaudited
+TLS/crypto; its Amazon and HTML parsers are heuristic scanners rather
+than a full DOM parser, so future markup changes may differ; the
+worker pool is bounded by `PoolTasks` width (`BLOOD_THREADS`, default
+CPU count).

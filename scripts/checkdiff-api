@@ -6,7 +6,6 @@
 #   scripts/checkdiff-api source openprinter
 #   scripts/checkdiff-api content beelink-ser8-stock
 #   scripts/checkdiff-api run beelink-ser8-stock
-#   scripts/checkdiff-api probe openprinter
 #   scripts/checkdiff-api logs -n 50 beelink
 #
 # Global flags (accepted anywhere):
@@ -35,9 +34,6 @@ Usage: scripts/checkdiff-api [--json] [--full] <cmd> [args]
                          item IDs are truncated unless --full
   overview               one-shot sources+state summary (errors first)
   content <id>           tracked content for a source ("View" dialog data)
-  probe <id|url>         fetch like the daemon would: status, body size,
-                         bot-protection fingerprint, extractor output.
-                         Ids resolve to their url/type/selector.
   run <id>               trigger an immediate check (202, coalesced)
   create <file.json>     add a source from a JSON file
   update <id> <file>     replace a source from a JSON file (full replace)
@@ -166,35 +162,6 @@ for s in sorted(d.get("sources", []), key=lambda x: x.get("id", "")):
 '
 }
 
-# probe_source <id|url> — run cmd/probe with the same url/type/
-# selector the daemon would use. An id is resolved against the
-# live config; anything else is treated as a URL.
-probe_source() {
-  local arg="$1"
-  local url="$arg" ptype="" selector="" prompt=""
-  if ! printf '%s' "$arg" | grep -q '^https\?://'; then
-    local src
-    src=$(api GET /api/sources | one_source "$arg") || exit 1
-    local rendered
-    rendered=$(python3 -c '
-import json, sys
-s = json.load(sys.stdin)
-print("\n".join([s.get("url", ""), s.get("type", ""),
-                 s.get("selector", "") or "", s.get("prompt", "") or ""]))
-' <<<"$src")
-    url=$(printf '%s\n' "$rendered" | sed -n '1p')
-    ptype=$(printf '%s\n' "$rendered" | sed -n '2p')
-    selector=$(printf '%s\n' "$rendered" | sed -n '3p')
-    prompt=$(printf '%s\n' "$rendered" | sed -n '4p')
-    echo "resolved: $arg -> $url (type=$ptype selector=$selector)" >&2
-  fi
-  local args=(-type "$ptype")
-  [ -n "$selector" ] && args+=(-selector "$selector")
-  [ -n "$prompt" ] && args+=(-prompt "$prompt")
-  [ "$JSON" = 1 ] && args+=(-json)
-  ( cd "$(dirname "$0")/.." && go run ./cmd/probe "${args[@]}" "$url" )
-}
-
 cmd="${1:-}"; shift || true
 case "$cmd" in
   ""|-h|--help|help) usage 0 ;;
@@ -212,9 +179,6 @@ case "$cmd" in
       api GET /api/state | state_view "${1:-}" 0
     fi ;;
   overview) api GET /api/overview | overview ;;
-  probe)
-    [ $# -ge 1 ] || { echo "usage: $0 probe <id|url>" >&2; exit 1; }
-    probe_source "$1" ;;
   content)
     [ $# -ge 1 ] || { echo "usage: $0 content <id>" >&2; exit 1; }
     api GET "/api/sources/$1/content" | pp ;;

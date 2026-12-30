@@ -1,8 +1,11 @@
 # AGENTS.md
 
-`checkdiff` polls URLs and files on a schedule and publishes to
-[ntfy.sh](https://ntfy.sh) when something changes. One Go binary,
-per-source goroutines, hot-reloadable TOML, small embedded web UI.
+`checkdiff` polls URLs/files on a schedule and sends an ntfy
+notification when something changes. It is implemented in
+[Blood](https://blood-lang.org/) 0.0.27 (`blood/`), with a small
+embedded web UI (`webui/web/`) and a token-protected JSON API. The
+old Go implementation was removed; its history remains in git and the
+benchmark snapshot is in [`docs/comparison.md`](docs/comparison.md).
 
 - User-facing docs: [`README.md`](README.md)
 - **Operating the deployed instance** (server URL, API, source
@@ -11,69 +14,97 @@ per-source goroutines, hot-reloadable TOML, small embedded web UI.
 ## Layout
 
 ```
-main.go       entry point (flags, signals, wiring)
-source/       Fetcher interface + one file per type
-check/        fetch → diff → notify decision
-state/        diff baseline per source
-daemon/       per-source goroutine supervisor, Reload, TriggerNow
-config/       TOML load/write, first-run generator, fsnotify watcher
-webapi/       HTTP server: JSON API + web UI
-notify/       ntfy publisher
-schedule/     Go duration + 5-field cron parser
-template/     URL {{...}} substitution
-webui/        embedded static UI (index.html, app.js, style.css)
-cmd/probe/    URL/fetcher probe CLI (see docs/operating.md)
-scripts/      checkdiff-api — operate the deployed daemon
+blood/
+  main.blood         entry point, flags, layer wiring, listener loop
+  store.blood        shared state, API backend, check execution, state flush
+  scheduler.blood    background scheduler dispatching due sources via PoolTasks
+  fetchers.blood     source fetchers + type dispatch (html parser here too)
+  amazon.blood       Amazon headers/interstitial/milestone/product parsing
+  llm.blood          page_llm OpenAI/Responses/Anthropic clients + sentinel
+  state.blood        state v2 serialization, v1 migration, trending TTL
+  config.blood       TOML parse/write, defaults, validation
+  types.blood        Source/Config/State/Notification/Data structs
+  api.blood          HTTP routes + static UI asset responses
+  serialize/parse_req/format/html_parse/jsonutil/http_util/notify/schedule
+  core_tests.blood   unit tests
+  gen_assets.py      embeds webui/web into assets.blood
+  build-linux.sh     static musl Linux x86-64 build via zig cc
+webui/web/           index.html, app.js, style.css, favicons
+scripts/checkdiff-api  SSH/API wrapper for the deployed daemon
+contrib/checkdiff.service  systemd user unit (BLOOD_THREADS=32)
+deploy.sh            build + deploy to luiscup
+docs/operating.md    runbook for the live instance
+docs/comparison.md   historical Go-vs-Blood benchmark
 ```
 
 ## Task routing
 
-- **Config, ops, or "why is this source failing"?** Stop here.
-  Read [`docs/operating.md`](docs/operating.md). Do not read
-  `source/*.go`; nothing under `source/` needs to change for a
-  configuration fix.
-- **Adding or changing a fetcher?** Read the section below, then
-  `source/amazon.go` as the canonical example (session cookies,
-  referer plumbing, single-value HTML).
+- **Config, ops, or "why is this source failing"?** Stop here. Read
+  [`docs/operating.md`](docs/operating.md). Do not change fetchers for
+  a configuration issue.
+- **Adding/changing a fetcher or server behavior?** Read the relevant
+  `blood/*.blood` files; `blood/amazon.blood` is a good example of a
+  type-specific parser, `blood/fetchers.blood` holds dispatch and HTTP
+  fetchers.
 
 ## Adding a new source type
 
-Each type is one file in `source/` implementing `Fetcher`
-(`Type`, `Fetch`, `Validate`, `Format`). Then:
-
-1. One-line entry in the `registry` map, `source/source.go`.
-2. Type-specific fields on `Source` (`source/source.go`), with
-   `omitempty` so existing configs keep loading.
-3. `renderTypeFields` in `webui/web/app.js` and the `<select>` in
-   `webui/web/index.html`.
-4. A `case` in `handleSourceContent`, `webapi/webapi.go`.
-5. A row in the source-type table in `README.md` plus a worked
-   TOML example, and the same row in `docs/operating.md`.
-6. `source/<name>_test.go` — follow `source/format_test.go` and
-   `source/source_test.go` (httptest, `t.Run`, table-driven).
-
-Fetchers that scrape a page use `source.DetectChallenge` (see
-`source/challenge.go`) so a bot-protection page reports the vendor
-instead of "no matching elements found".
+1. Add type-specific fields to `Source` in `blood/types.blood`
+   (`new_source`, `clone_source`).
+2. Parse/write/validate/default fields in `blood/config.blood`
+   (`parse_source_toml`, `write_config_toml`, `validate_source`,
+   `apply_source_defaults`), and the JSON source body in
+   `blood/parse_req.blood` + `blood/serialize.blood`.
+3. Implement the fetcher in `blood/fetchers.blood` (or its own
+   `.blood` file in the same package), and add a dispatch arm to
+   `fetch_source`. Use the shared HTTP helpers in `blood/http_util.blood`
+   (redirects are followed there) and `blood/html_parse.blood`.
+4. Update formatting/content handling in `blood/format.blood` /
+   `blood/store.blood` if it is a single-value or special type.
+5. Add fields/UI in `webui/web/index.html` + `app.js`, then run
+   `python3 blood/gen_assets.py` to regenerate `blood/assets.blood`.
+6. Add unit tests to `blood/core_tests.blood`.
+7. Update the source-type tables in `README.md` and
+   `docs/operating.md`.
 
 ## Building, testing, linting
 
+Use Blood 0.0.27 at `~/.local/blood/blood` (or on `PATH`). Run from
+repo root:
+
 ```sh
-make build           # ./bin/checkdiff
-go test ./...        # ~300 tests, ~1s
-go vet ./...         # must be clean
-gofmt -l .           # no output = nothing to reformat
+make check          # blood check
+make test           # blood test
+make lint           # blood lint (must exit 0; warnings are noisy)
+make build          # native release bin/checkdiff
+make linux          # static Linux x86-64 bin/checkdiff via zig cc
 ```
 
-CI (`.github/workflows/ci.yml`) runs the same four on every push
-and PR. Run them before delivering.
+Direct commands:
+
+```sh
+export PATH="$HOME/.local/blood:$PATH"
+cd blood
+blood check
+blood test
+blood lint
+./build-linux.sh ../bin/checkdiff
+```
+
+`build-linux.sh` needs zig 0.17.x (from mise or `PATH`) and wraps
+`zig cc` for `x86_64-linux-musl`; override `ZIG_TARGET=x86_64-linux-gnu`
+for glibc. Run `python3 blood/gen_assets.py` after any `webui/web`
+change (it regenerates `blood/assets.blood`).
+
+CI is not configured after the Go removal; run the checks above before
+committing.
 
 ## Commits
 
 - Imperative subject ("Add X", not "Added X").
 - Body explains the why; the diff shows the what.
-- New source type PRs include the `README.md` + `docs/operating.md`
-  table rows in the same commit.
+- Source-type PRs include `README.md` + `docs/operating.md` table rows
+  and regenerated `assets.blood`.
 
 ## Deploying
 
@@ -81,7 +112,10 @@ and PR. Run them before delivering.
 ./deploy.sh
 ```
 
-Builds for `linux/amd64`, scp's to the `luiscup` SSH alias, and
-restarts the systemd user service. It does **not** touch the
-server's config — manage that through the API
-([`docs/operating.md`](docs/operating.md)).
+Builds the static Blood Linux binary with `blood/build-linux.sh`,
+uploads the binary + `contrib/checkdiff.service` to the `luiscup` SSH
+alias, installs to `~/bin/checkdiff`, and restarts the systemd user
+service. It does **not** touch the server's config/state — manage
+those through the API/UI ([`docs/operating.md`](docs/operating.md)).
+The service sets `BLOOD_THREADS=32` because the host has one CPU but
+checkdiff is I/O-bound.

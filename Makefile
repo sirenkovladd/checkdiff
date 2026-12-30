@@ -1,47 +1,43 @@
-# checkdiff — make targets
+# checkdiff — make targets (Blood implementation)
 #
-#   make build         compile ./bin/checkdiff
-#   make run           run the daemon in the foreground
-#   make service       install the systemd user unit and start the daemon
-#   make uninstall     stop the service and remove the binary
-#   make clean         remove ./bin
+#   make build   compile a native release ./bin/checkdiff
+#   make linux   cross-compile static Linux x86-64 ./bin/checkdiff
+#   make run     run the daemon in the foreground
+#   make check   Blood typecheck
+#   make test    Blood tests
+#   make lint    Blood lint
+#   make clean   remove ./bin
+#
+# Override BLOOD=/path/to/blood if Blood is not at ~/.local/blood/blood.
 
-BIN_DIR        := $(CURDIR)/bin
-BINARY         := $(BIN_DIR)/checkdiff
-INSTALL_BIN    := /usr/local/bin/checkdiff
-CONFIG         := $(HOME)/.config/checkdiff/config.toml
-STATE          := $(HOME)/.local/share/checkdiff/state.json
-SERVICE_DIR    := $(HOME)/.config/systemd/user
-SERVICE_FILE   := $(SERVICE_DIR)/checkdiff.service
+BIN_DIR   := $(CURDIR)/bin
+BINARY    := $(BIN_DIR)/checkdiff
+BLOOD     ?= $(HOME)/.local/blood/blood
+CONFIG    := $(HOME)/.config/checkdiff/config.toml
+STATE     := $(HOME)/.local/share/checkdiff/state.json
 
-.PHONY: build run service uninstall clean
+.PHONY: build linux run check test lint clean
 
 build:
 	@mkdir -p $(BIN_DIR)
-	go build -trimpath -o $(BINARY) .
+	cd blood && $(BLOOD) build --release -o $(BINARY)
 	@echo "built $(BINARY)"
+
+linux:
+	@mkdir -p $(BIN_DIR)
+	cd blood && ./build-linux.sh $(BINARY)
 
 run: build
 	$(BINARY) -config $(CONFIG) -state $(STATE) -v
 
-# Install the systemd user unit and start the daemon. On first
-# run, the daemon will auto-generate a config with a random
-# token at $(CONFIG) if one doesn't exist.
-service: build
-	install -d $(SERVICE_DIR)
-	install -m 0644 contrib/checkdiff.service $(SERVICE_FILE)
-	# Patch the ExecStart to use the user's actual config path.
-	sed -i 's|/etc/checkdiff/config.toml|$(CONFIG)|g; s|/var/lib/checkdiff/state.json|$(STATE)|g; s|/usr/local/bin/checkdiff|$(INSTALL_BIN)|g' $(SERVICE_FILE)
-	systemctl --user daemon-reload
-	systemctl --user enable --now checkdiff.service
-	@echo "service installed and started"
-	@echo "check status: systemctl --user status checkdiff.service"
+check:
+	cd blood && $(BLOOD) check
 
-uninstall:
-	-systemctl --user disable --now checkdiff.service 2>/dev/null
-	rm -f $(SERVICE_FILE) $(INSTALL_BIN)
-	systemctl --user daemon-reload
-	@echo "uninstalled"
+test:
+	cd blood && $(BLOOD) test
+
+lint:
+	cd blood && $(BLOOD) lint
 
 clean:
 	rm -rf $(BIN_DIR)

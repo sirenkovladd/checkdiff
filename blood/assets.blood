@@ -1427,7 +1427,7 @@ function sourceFormFieldsHTML(s, isEdit) {
       '<label class="field">Link<input id="f-link" value="' + esc(s.link || "") + '" placeholder="static click target for notifications" autocomplete="off" spellcheck="false"></label>' +
       '<label class="field">ntfy topic<input id="f-topic" value="' + esc(s.topic || "") + '" placeholder="blank = global topic" autocomplete="off"></label>' +
       '<label class="field">Interval<input id="f-interval" value="' + esc(s.check_interval || "") + '" placeholder="e.g. 30m or 0 */6 * * * (blank = global default)" autocomplete="off"></label>' +
-      '<p class="hint">Accepts a Go duration (<code>30m</code>, <code>1h</code>) or a 5-field cron expression (<code>0 */6 * * *</code>).</p>' +
+      '<p class="hint">Accepts a duration (<code>30m</code>, <code>1h</code>) or a 5-field cron expression (<code>0 */6 * * *</code>).</p>' +
     "</section>" +
     '<section class="form-section"><h4>Behavior</h4>' +
       '<label class="check-field"><input type="checkbox" id="f-enabled"' + (isEnabled(s) ? " checked" : "") + "><span>Enabled<small>Include this source in scheduled checks</small></span></label>" +
