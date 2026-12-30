@@ -70,6 +70,15 @@ checking more sources concurrently than CPUs.
 - CLI: `-config`, `-state`, `-gh`, `-v` (fetch/result/error logs).
 - Linux cross-compile via `build-linux.sh`.
 
+## Real deployment validation
+
+Validated against copies of the live `luiscup` config and state on
+2026-12-30 (17 sources, 10 enabled): all sources loaded and all enabled
+sources triggered with zero errors, saving state v2 with an updated
+`last_run` while production config/state stayed untouched. This caught
+and fixed missing redirect-following on HTTP fetches; see
+[`COMPARISON.md`](COMPARISON.md) for details.
+
 ## Known gaps / differences from Go
 
 - **Concurrency model:** a background scheduler task dispatches due

@@ -52,7 +52,7 @@ fn amazon_get(url: str, cookies: str, referer: str) -> (u16, str, Vec<str>) need
     if referer.trim().len() > 0u64 {
         req = amazon_add_header(move req, "Referer", referer.trim())?
     }
-    let resp = match try http.Client.execute(req) {
+    let resp = match try http.execute_with_redirects(req, http.RedirectConfig {}) {
         .Ok(r) => r,
         .Err(e) => fail Err.Server { text: "GET ${url}: ${e.describe()}" },
     }

@@ -18,8 +18,8 @@ REMOTE_SERVICE='~/.config/systemd/user/checkdiff.service'
 
 # Local paths. The config is intentionally not deployed from here —
 # manage it directly on the server (e.g. via the web UI / API, or
-# by hand). This script ships the binary and the systemd unit, then
-# restarts the service.
+# by hand). This script builds the Blood Linux binary and ships it
+# with the systemd unit, then restarts the service.
 LOCAL_BIN="bin/checkdiff"
 LOCAL_SERVICE="contrib/checkdiff.service"
 
@@ -33,8 +33,13 @@ if [ ! -f "$LOCAL_SERVICE" ]; then
   exit 1
 fi
 
-echo "Building binary for linux/amd64..."
-GOOS=linux GOARCH=amd64 go build -trimpath -o "$LOCAL_BIN" .
+echo "Building Blood binary for linux/amd64..."
+if [ ! -x blood/build-linux.sh ]; then
+  echo "error: blood/build-linux.sh not found or not executable" >&2
+  exit 1
+fi
+mkdir -p bin
+(cd blood && ./build-linux.sh "../$LOCAL_BIN")
 
 # Compute local SHA-256 (always 64 hex chars).
 LOCAL_BIN_SHA=$(shasum -a 256 "$LOCAL_BIN" | awk '{print $1}')

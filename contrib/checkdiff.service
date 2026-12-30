@@ -18,6 +18,9 @@ Type=simple
 # matches what the README documents.
 ExecStart=%h/bin/checkdiff -config %h/.config/checkdiff/config.toml -state %h/.local/share/checkdiff/state.json -v
 WorkingDirectory=%h
+# Blood's PoolTasks worker pool defaults to CPU count (1 on this host).
+# Checkdiff is I/O-bound; widen the pool so due sources check concurrently.
+Environment=BLOOD_THREADS=32
 Restart=always
 RestartSec=5
 

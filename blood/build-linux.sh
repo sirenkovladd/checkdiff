@@ -26,10 +26,12 @@ if [ -z "$zig" ]; then
 fi
 blood_bin="${BLOOD:-}"
 if [ -z "$blood_bin" ]; then
-  if command -v blood >/dev/null 2>&1; then
-    blood_bin="$(command -v blood)"
-  elif [ -x "$HOME/.local/blood/blood" ]; then
+  # Prefer the local release install over a mise shim, which may not
+  # have a global version selected.
+  if [ -x "$HOME/.local/blood/blood" ]; then
     blood_bin="$HOME/.local/blood/blood"
+  elif command -v blood >/dev/null 2>&1; then
+    blood_bin="$(command -v blood)"
   fi
 fi
 if [ -z "$blood_bin" ]; then

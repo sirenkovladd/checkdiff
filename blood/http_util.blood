@@ -38,7 +38,7 @@ pub fn http_get_headers(url: str, accept: str, extra: Vec<(str, str)>) -> Vec<u8
         let (name, value) = item
         req = add_header(move req, name, value)?
     }
-    let resp = match try http.Client.execute(req) {
+    let resp = match try http.execute_with_redirects(req, http.RedirectConfig {}) {
         .Ok(r) => r,
         .Err(e) => fail Err.Server { text: "GET ${url}: ${e.describe()}" },
     }
@@ -62,7 +62,7 @@ pub fn http_post(url: str, content_type: str, body: str, extra: Vec<(str, str)>)
         let (name, value) = item
         req = add_header(move req, name, value)?
     }
-    let resp = match try http.Client.execute(req) {
+    let resp = match try http.execute_with_redirects(req, http.RedirectConfig {}) {
         .Ok(r) => r,
         .Err(e) => fail Err.Server { text: "POST ${url}: ${e.describe()}" },
     }

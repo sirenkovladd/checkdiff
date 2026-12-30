@@ -1,5 +1,12 @@
 # checkdiff
 
+> **Production note (2026-12-30):** the deployed daemon is now the
+> [Blood](https://blood-lang.org/) rewrite in [`blood/`](blood/);
+> `deploy.sh` builds the static Linux binary from `blood/` via
+> `blood/build-linux.sh`. The Go implementation and tests remain in
+> this tree for reference. See [`blood/COMPARISON.md`](blood/COMPARISON.md)
+> for parity and benchmarks.
+
 A long-running Go daemon that polls a handful of URLs/files and
 pushes a notification to [ntfy.sh](https://ntfy.sh) whenever
 something has changed. The daemon manages its own per-source

@@ -84,6 +84,29 @@ production `checkdiff` service was not touched.
 | Startup to first API response | 8.71 ms | 2.33 ms | **−73.3%** (3.7× faster) |
 | Ready (all 12 first checks done) | 34.93 ms | 23.03 ms | **−34.1%** (1.5× faster) |
 
+## Real deployment validation (luiscup, 2026-12-30)
+
+Copied the live `~/.config/checkdiff/config.toml` and
+`~/.local/share/checkdiff/state.json` (17 sources / 17 state entries:
+5 `page_llm`, 3 `json_value`, 2 `html`, 2 `json`, `github_file`,
+`github_trending`, `costco`, `amazon`, `track17`) into a temp dir on
+`luiscup`, rewrote only `[web].listen` and `[ntfy].server` to a local
+mock, and ran the static Linux Blood binary with `BLOOD_THREADS=32`:
+
+- Loaded all 17 sources and 17 state entries with item counts matching
+  production, token masked, no errors.
+- Triggered all 10 enabled sources via `POST /api/sources/{id}/run`:
+  all completed in 11.3 s, **zero errors**, no pending sources after.
+  (`gh-trending` reported 10 new repos vs the copied baseline — normal
+  drift; notification captured by the local mock.)
+- Found and fixed one real-config bug: multi-step page fetches did not
+  follow HTTP redirects (`opencode-go-docs` got `GET ... HTTP 301`).
+  Blood now uses `http.execute_with_redirects` for GET/POST and Amazon
+  requests; retest passed.
+- Saved state v2 with all 17 sources and an updated top-level
+  `last_run`; production config/state hashes were unchanged before/after
+  (production Go daemon untouched).
+
 ## Functional parity
 
 | Area | Go | Blood |
