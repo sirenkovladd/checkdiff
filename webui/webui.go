@@ -10,7 +10,7 @@ import (
 	"io/fs"
 )
 
-//go:embed web/*.html web/*.css web/*.js
+//go:embed web/*.html web/*.css web/*.js web/*.svg web/*.ico
 var assets embed.FS
 
 // FS returns the web UI files as an fs.FS rooted at the

@@ -1,137 +1,147 @@
-<!DOCTYPE html>
-<html lang="en">
+<!doctype html>
+<html lang="en" data-theme="dark">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>checkdiff</title>
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="alternate icon" href="favicon.ico" sizes="32x32">
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
-<header>
-  <h1>checkdiff</h1>
-  <nav>
-    <button id="refresh" class="action">Refresh</button>
-    <button id="settings-btn" class="action">Settings</button>
-    <button id="logout-btn" class="action">Sign out</button>
-  </nav>
-</header>
-
-<main>
-  <section id="login-section" hidden>
-    <h2>Sign in</h2>
-    <p>Enter the token from your <code>config.toml</code> (<code>[web] token</code>):</p>
-    <input type="password" id="token-input" placeholder="Token" autofocus>
-    <button id="connect-btn" class="primary">Connect</button>
-    <p id="login-error" class="error" hidden></p>
-  </section>
-
-  <section id="main-section" hidden>
-    <h2>Sources</h2>
-    <table>
-      <thead>
-        <tr>
-          <th>ID</th>
-          <th>Name</th>
-          <th>Type</th>
-          <th>URL</th>
-          <th>Interval</th>
-          <th>Enabled</th>
-          <th>Last run</th>
-          <th>Next run</th>
-          <th>Items</th>
-          <th>Last diff</th>
-          <th>Actions</th>
-        </tr>
-      </thead>
-      <tbody id="sources-tbody">
-        <tr><td colspan="11">Loading…</td></tr>
-      </tbody>
-    </table>
-  </section>
-</main>
-
-<dialog id="source-dialog">
-  <form id="source-form" method="dialog">
-    <h2 id="source-dialog-title">Add source</h2>
-    <label>Type
-      <select name="type" id="source-type">
-        <option value="json">json</option>
-        <option value="html">html</option>
-        <option value="github_file">github_file</option>
-        <option value="json_value">json_value</option>
-        <option value="amazon">amazon</option>
-        <option value="github_trending">github_trending</option>
-        <option value="page_llm">page_llm</option>
-        <option value="nfvl">nfvl</option>
-        <option value="costco">costco</option>
-        <option value="parcel">parcel</option>
-        <option value="track17">track17</option>
-      </select>
-    </label>
-    <label>ID <input name="id" id="source-id" required></label>
-    <label>Name <input name="name" id="source-name"></label>
-    <label>URL <input name="url" id="source-url"></label>
-    <p class="hint">Placeholders: <code>{{.UnixMilli}}</code> <code>{{.Unix}}</code> <code>{{.ISO}}</code> <code>{{.Date}}</code> <code>{{.UUID}}</code></p>
-    <label>Link <input name="link" id="source-link"></label>
-    <p class="hint">Static URL used as the notification's click target when items don't carry their own per-item link (falls back here before the source's URL). Useful for single-page sources (e.g. one package tracker) where every item should open the same page.</p>
-    <label>ntfy topic <input name="topic" id="source-topic" placeholder="blank = global topic"></label>
-    <p class="hint">Publishes this source's notifications to its own ntfy channel instead of the global <code>[ntfy] topic</code>. The ntfy server stays the same; only the channel differs.</p>
-    <label>Interval <input name="check_interval" id="source-interval" placeholder="e.g. 30m or &quot;0 */6 * * *&quot; (blank = global default)"></label>
-    <p class="hint">Accepts a Go duration (<code>30m</code>, <code>1h</code>) or a 5-field cron expression (<code>0 */6 * * *</code>).</p>
-    <label>Enabled <input type="checkbox" name="enabled" id="source-enabled" checked></label>
-    <label>Ignore removals <input type="checkbox" name="ignore_removals" id="source-ignore-removals"></label>
-    <p class="hint">When checked, removals don't notify: a removal-only diff is silently recorded, and a mixed diff notifies about additions only. Useful for rolling-window pages (e.g. changelogs) where old entries dropping off isn't change-worthy.</p>
-    <label>Hide source URL <input type="checkbox" name="hide_source" id="source-hide-source"></label>
-    <p class="hint">When checked, the notification body omits the <code>Source: &lt;url&gt;</code> trailer line (the URL still travels in the notification's click target). Useful for long or noisy API URLs.</p>
-    <div id="source-type-fields"></div>
-    <menu>
-      <button value="cancel">Cancel</button>
-      <button id="source-save" value="default" class="primary">Save</button>
-    </menu>
-  </form>
-</dialog>
-
-<dialog id="content-dialog">
-  <form method="dialog">
-    <h2 id="content-title">Source content</h2>
-    <div id="content-body">
-      <p class="hint">Loading…</p>
+<div class="login-view" id="login-view" hidden>
+  <div class="login-card">
+    <div class="brand">
+      <span class="mark" aria-hidden="true">
+        <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M5 8h10M8 16h11"/><circle cx="17.5" cy="8" r="1.7" fill="currentColor" stroke="none"/></svg>
+      </span>
+      <span class="brand-name">checkdiff</span>
     </div>
-    <menu>
-      <button value="cancel">Close</button>
-    </menu>
+    <h1>Sign in</h1>
+    <p class="hint">Enter the token from your <code>config.toml</code> (<code>[web] token</code>).</p>
+    <form class="login-form" id="login-form" novalidate>
+      <label class="field">Token
+        <input type="password" id="token-input" placeholder="Token" autocomplete="current-password" autofocus>
+      </label>
+      <p id="login-error" class="form-error" role="alert" hidden></p>
+      <button type="submit" class="btn primary" id="connect-btn">Connect</button>
+    </form>
+  </div>
+</div>
+
+<div class="app" id="app" hidden>
+  <header class="topbar">
+    <div class="brand">
+      <span class="mark" aria-hidden="true">
+        <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M5 8h10M8 16h11"/><circle cx="17.5" cy="8" r="1.7" fill="currentColor" stroke="none"/></svg>
+      </span>
+      <span class="brand-name">checkdiff</span>
+      <span class="brand-count" id="brand-count"></span>
+    </div>
+    <label class="search" aria-label="Search sources">
+      <svg class="icon icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="6.5"/><path d="m16 16 4.5 4.5"/></svg>
+      <input type="search" id="search-input" placeholder="Search sources…" autocomplete="off" spellcheck="false">
+      <span class="kbd">⌘K</span>
+    </label>
+    <div class="top-actions">
+      <span class="live"><span class="live-dot"></span><span id="live-text">Live · updated just now</span></span>
+      <button class="icon-btn" id="theme-btn" aria-label="Switch theme" title="Switch theme">
+        <svg class="icon sun-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>
+        <svg class="icon moon-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M21 12.8A9 9 0 1 1 11.2 3 7 7 0 0 0 21 12.8Z"/></svg>
+      </button>
+      <button class="icon-btn" id="refresh-btn" aria-label="Refresh" title="Refresh">
+        <svg class="icon" id="refresh-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M20 11a8 8 0 1 0-2.3 6.1"/><path d="M20 4v7h-7"/></svg>
+      </button>
+      <button class="icon-btn" id="settings-btn" aria-label="Settings" title="Settings">
+        <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.9l.06.06-2.8 2.8-.06-.06a1.7 1.7 0 0 0-1.9-.34 1.7 1.7 0 0 0-1.04 1.56V21h-4v-.08A1.7 1.7 0 0 0 8.96 19.4a1.7 1.7 0 0 0-1.9.34l-.06.06-2.8-2.8.06-.06A1.7 1.7 0 0 0 4.6 15 1.7 1.7 0 0 0 3.08 14H3v-4h.08A1.7 1.7 0 0 0 4.6 8.96a1.7 1.7 0 0 0-.34-1.9l-.06-.06 2.8-2.8.06.06A1.7 1.7 0 0 0 8.96 4.6 1.7 1.7 0 0 0 10 3.08V3h4v.08a1.7 1.7 0 0 0 1.04 1.56 1.7 1.7 0 0 0 1.9-.34l.06-.06 2.8 2.8-.06.06A1.7 1.7 0 0 0 19.4 8.96 1.7 1.7 0 0 0 20.92 10H21v4h-.08A1.7 1.7 0 0 0 19.4 15Z"/></svg>
+      </button>
+      <button class="icon-btn" id="logout-btn" aria-label="Sign out" title="Sign out">
+        <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4M16 17l5-5-5-5M21 12H9"/></svg>
+      </button>
+    </div>
+  </header>
+
+  <main class="content">
+    <section class="summary" aria-label="Overview">
+      <div class="stat">
+        <div class="stat-label">Active sources</div>
+        <div class="stat-value num"><span id="stat-active">0</span> <small id="stat-total">/ 0 total</small></div>
+        <div class="stat-line" id="stat-paused">0 paused</div>
+      </div>
+      <div class="stat">
+        <div class="stat-label">Items watched</div>
+        <div class="stat-value num" id="stat-items">0</div>
+        <div class="stat-line" id="stat-types">across 0 source types</div>
+      </div>
+      <div class="stat">
+        <div class="stat-label">Last diff</div>
+        <div class="stat-value num"><span class="add" id="stat-added">+0</span> <span class="rem" id="stat-removed">−0</span></div>
+        <div class="stat-line" id="stat-changed">0 sources changed</div>
+      </div>
+      <div class="stat">
+        <div class="stat-label">Health</div>
+        <div class="stat-value num ok" id="stat-health">All clear</div>
+        <div class="stat-line" id="stat-health-line">0 errors</div>
+      </div>
+    </section>
+
+    <div class="toolbar">
+      <div class="tabs" role="tablist" aria-label="Filter sources" id="filter-tabs">
+        <span class="tabs-indicator" id="tab-indicator" aria-hidden="true"></span>
+        <button class="tab" role="tab" aria-selected="true" data-filter="all">All <span class="tab-count" data-count="all">0</span></button>
+        <button class="tab" role="tab" aria-selected="false" data-filter="active">Active <span class="tab-count" data-count="active">0</span></button>
+        <button class="tab" role="tab" aria-selected="false" data-filter="paused">Paused <span class="tab-count" data-count="paused">0</span></button>
+        <button class="tab" role="tab" aria-selected="false" data-filter="errors">Errors <span class="tab-count" data-count="errors">0</span></button>
+      </div>
+      <div class="toolbar-right">
+        <button class="btn primary" id="add-btn">
+          <svg class="icon icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
+          Add source
+        </button>
+      </div>
+    </div>
+
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th class="col-source">Source</th>
+            <th class="col-status">Status</th>
+            <th class="col-schedule">Next check</th>
+            <th class="col-change">Change</th>
+            <th class="col-actions" style="text-align:right">Actions</th>
+          </tr>
+        </thead>
+        <tbody id="sources-body"></tbody>
+      </table>
+      <div class="table-foot">
+        <span id="table-foot-text">Loading…</span>
+        <button class="foot-link" id="clear-filters" hidden>Clear filters</button>
+      </div>
+    </div>
+  </main>
+</div>
+
+<div class="backdrop" id="backdrop"></div>
+<aside class="drawer" id="drawer" role="dialog" aria-modal="true" aria-labelledby="drawer-title" aria-hidden="true">
+  <div id="drawer-content" style="display:flex;flex-direction:column;min-height:0;flex:1"></div>
+</aside>
+
+<dialog class="modal" id="confirm-dialog" aria-labelledby="confirm-title">
+  <form method="dialog" class="modal-inner" id="confirm-form">
+    <div class="modal-icon" aria-hidden="true" id="confirm-icon">
+      <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 8v5M12 16.5v.2"/><path d="M10.3 4.7 2.8 18a1.6 1.6 0 0 0 1.4 2.4h15.6a1.6 1.6 0 0 0 1.4-2.4L13.7 4.7a1.9 1.9 0 0 0-3.4 0Z"/></svg>
+    </div>
+    <h2 id="confirm-title">Confirm</h2>
+    <p id="confirm-text"></p>
+    <div class="modal-actions">
+      <button value="cancel" class="btn">Cancel</button>
+      <button value="confirm" class="btn danger" id="confirm-btn">Confirm</button>
+    </div>
   </form>
 </dialog>
 
-<dialog id="settings-dialog">
-  <form id="settings-form" method="dialog">
-    <h2>Settings</h2>
-    <label>ntfy server <input name="server" id="settings-server"></label>
-    <label>ntfy topic <input name="topic" id="settings-topic"></label>
-    <label>Default interval <input name="interval" id="settings-interval" placeholder="e.g. 1h"></label>
-    <label>Web listen address <input name="listen" id="settings-listen" placeholder="e.g. 127.0.0.1:8080"></label>
-    <label>Web token <input name="token" id="settings-token" placeholder="leave blank to keep current token"></label>
-    <h3>LLM summarizer (page_llm sources)</h3>
-    <label>LLM provider <input name="llm-provider" id="settings-llm-provider" placeholder='openai, anthropic, or responses (blank = keep current)'></label>
-    <label>LLM server <input name="llm-server" id="settings-llm-server" placeholder="e.g. https://opencode.ai/zen/go/v1"></label>
-    <label>LLM model <input name="llm-model" id="settings-llm-model" placeholder='e.g. glm-5.3-flash (blank = keep current)'></label>
-    <label>LLM API key env <input name="llm-api-key-env" id="settings-llm-api-key-env" placeholder="e.g. OPENCODE_API_KEY"></label>
-    <label>LLM API key file <input name="llm-api-key-file" id="settings-llm-api-key-file" placeholder="path to key file (raw or JSON)"></label>
-    <label>LLM API key path <input name="llm-api-key-path" id="settings-llm-api-key-path" placeholder='e.g. opencode-go.key (dot path into a JSON key store)'></label>
-    <p class="hint">The key itself is never stored in config.toml — only the env var name / file path. The daemon reads the key at startup and on every config reload.</p>
-    <p class="hint">Token and listen changes take effect on save. Other ntfy changes take effect immediately.</p>
-    <p>
-      <button type="button" id="settings-rotate" class="action">Rotate token</button>
-      <span class="hint">Generates a new random token, writes it to <code>config.toml</code>, updates this browser's <code>localStorage</code>, and shows the new value once so you can copy it elsewhere.</span>
-    </p>
-    <p id="settings-rotated" class="hint" hidden></p>
-    <p id="settings-error" class="error" hidden></p>
-    <menu>
-      <button value="cancel">Cancel</button>
-      <button id="settings-save" value="default" class="primary">Save</button>
-    </menu>
-  </form>
-</dialog>
+<div class="toasts" id="toasts" aria-live="polite" aria-atomic="false"></div>
 
 <script src="app.js"></script>
 </body>
