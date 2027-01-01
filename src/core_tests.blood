@@ -86,6 +86,12 @@ test "schedules parse durations and cron" {
     assert validate_interval("5s") is .Some(_)
     assert validate_interval("15m") is .None
     assert parse_timestamp("2026-12-30T07:48:34.783264Z") is .Some(_)
+    assert format_epoch_ns(1_798_761_600_000_000_000) == "2027-01-01T00:00:00Z"
+    assert format_epoch_ns(1_803_859_199_000_000_000) == "2027-02-28T23:59:59Z"
+    assert format_epoch_ns(1_803_859_200_000_000_000) == "2027-03-01T00:00:00Z"
+    assert format_epoch_ns(1_830_297_600_000_000_000) == "2028-01-01T00:00:00Z"
+    let rollover = next_run_after("1h", 1_798_759_800_000_000_000)?
+    assert rollover == "2027-01-01T00:30:00Z"
 }
 
 test "settings update applies partial blocks" {
